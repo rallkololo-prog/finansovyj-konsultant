@@ -8,7 +8,7 @@ const root = path.join(__dirname, "..");
 const app = path.join(root, "app");
 const clean = s => s.replace(/^\uFEFF/, "");
 
-const order = ["pdfread.js", "classify.js", "import.js", "bootstrap.js", "engine.js", "app.js", "pwa.js", "vk.js"];
+const order = ["pdfread.js", "classify.js", "import.js", "bootstrap.js", "engine.js", "app.js", "pwa.js", "vendor/vk-bridge.min.js", "vk.js"];
 const parts = order.map(f => clean(fs.readFileSync(path.join(app, f), "utf8")));
 
 // демо-данные кладём в localStorage до того, как стартует bootstrap.js
