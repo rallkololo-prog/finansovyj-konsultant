@@ -449,8 +449,9 @@ input[type=range]{accent-color:var(--green);width:100%}
   box-shadow:0 6px 18px rgba(28,107,88,.28)}
 .install-btn:active{transform:translateX(-50%) scale(.98)}
 @media (min-width:721px){.install-btn{bottom:20px}}
-/* встроенный режим (Telegram/VK): без лишних отступов снизу */
-html.embedded body{padding-bottom:0}
+/* встроенный режим (Telegram/VK): на десктопе нижней панели нет, отступ не нужен.
+   На телефоне панель есть — отступ под неё должен остаться. */
+@media (min-width:721px){ html.embedded body{padding-bottom:0} }
 
 /* --- страница «Как пользоваться» --- */
 .steps{margin:0;padding-left:20px;display:grid;gap:8px;font-size:13.5px;line-height:1.6;color:var(--ink-2)}
