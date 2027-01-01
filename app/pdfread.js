@@ -25,9 +25,28 @@
     return new Uint8Array(buf);
   }
 
+  // Разбор денежной строки из PDF: «100,00 ₽», «1 234,56», «-1 234,56», «(100,00)».
+  // Десятичный разделитель — последний из «,» и «.», остальные считаются тысячными,
+  // иначе из «100,00 ₽» получалось 1000000. Даты (18.12.2027) суммами не считаются.
   function parseAmount(s) {
-    const m = /[-+]?\d+(?:\.\d+)?/.exec(s);
-    return m ? parseFloat(m[0]) : null;
+    if (s == null) return null;
+    let t = String(s).replace(/[\u2212\u2013\u2014]/g, "-").replace(/\b\d{2}\.\d{2}\.\d{4}\b/g, " ");
+    const m = /([-+]?)\s*(\(\s*)?(\d[\d \u00a0\u202f]*(?:[.,]\d+)?)(\s*\))?/.exec(t);
+    if (!m) return null;
+    let raw = m[3].replace(/[\s\u00a0\u202f]/g, "");
+    const comma = raw.lastIndexOf(","), dot = raw.lastIndexOf(".");
+    if (comma >= 0 && dot >= 0) {
+      raw = comma > dot ? raw.replace(/\./g, "").replace(",", ".") : raw.replace(/,/g, "");
+    } else if (comma >= 0 || dot >= 0) {
+      const sep = comma >= 0 ? "," : ".";
+      const parts = raw.split(sep);
+      if (parts.length > 2) raw = parts.join("");
+      else if (parts[1].length === 3 && parts[0].length > 1) raw = parts.join("");
+      else raw = parts.join(".");
+    }
+    const v = parseFloat(raw);
+    if (!isFinite(v)) return null;
+    return (m[1] === "-" || (m[2] && m[1] !== "+")) ? -v : v;
   }
 
   async function read(arrayBuffer) {
@@ -37,10 +56,10 @@
     const streams = new Map();       // num -> Uint8Array (распакованный stream)
 
     // 1. все объекты
-    const re = /(?<![0-9])(\d+)\s+(\d+)\s+obj\b/g;
+    const re = /(^|[^0-9])(\d+)\s+(\d+)\s+obj\b/g;   // без lookbehind: старые WebView его не понимают
     let m;
     while ((m = re.exec(src))) {
-      const num = parseInt(m[1], 10);
+      const num = parseInt(m[2], 10);
       const start = re.lastIndex;
       const end = src.indexOf("endobj", start);
       if (end < 0) continue;
@@ -386,6 +405,6 @@
     return out;
   }
 
-  g.PDFREAD = { read };
-  if (typeof module !== "undefined" && module.exports) module.exports = { read };
+  g.PDFREAD = { read, parseAmount };
+  if (typeof module !== "undefined" && module.exports) module.exports = { read, parseAmount };
 })(typeof globalThis !== "undefined" ? globalThis : this);

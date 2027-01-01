@@ -50,6 +50,24 @@
   const r2 = x => Math.round(x * 100) / 100;
   const r1 = x => Math.round(x * 10) / 10;
 
+  // годовые итоги для таблицы «покупательские привычки по годам»: в расходы и число
+  // покупок попадают только покупки и комиссии, переводы людям (p2p) — отдельной колонкой
+  const YEARS = Object.create(null);
+  ROWS.forEach(r => {
+    const y = r.iso.slice(0, 4);
+    const v = YEARS[y] = YEARS[y] || { spend: 0, cnt: 0, income: 0, invest: 0, p2p: 0, cash: 0 };
+    if (r.a < 0 && (r.k === "purchase" || r.k === "fee")) { v.spend += -r.a; v.cnt += 1; }
+    else if (r.a > 0 && (r.k === "in_in" || r.k === "salary" || r.k === "bonus" || r.k === "cashback" || r.k === "interest")) v.income += r.a;
+    if (r.a < 0 && (r.k === "invest_out" || r.k === "invest_in")) v.invest += -r.a;
+    if (r.a < 0 && (r.k === "p2p" || r.k === "ext_bank")) v.p2p += -r.a;
+    if (r.a < 0 && r.k === "cash_out") v.cash += -r.a;
+  });
+  Object.keys(YEARS).forEach(y => {
+    const v = YEARS[y];
+    v.spend = r2(v.spend); v.income = r2(v.income);
+    v.invest = r2(v.invest); v.p2p = r2(v.p2p); v.cash = r2(v.cash);
+  });
+
   // overrides: {brand: catName} — подтверждённые пользователем категории
   function computeBlock(from, to, overrides, srcFilter) {
     overrides = overrides || {};
@@ -61,7 +79,7 @@
     const catOf = r => (typeof ovc[r.b] === "number" ? ovc[r.b] : r.ci);
 
     const months = monthsBetween(from, to);
-    const days = Math.round((dt(to) - dt(from)) / DAY) + 1;
+    const days = Math.max(1, Math.round((dt(to) - dt(from)) / DAY) + 1);
     const perMonthDiv = days / 30.4375;
 
     const srcOk = r => !srcFilter || srcFilter === "all" || (srcFilter === "tb" ? r.src === 0 : r.src === 1);
@@ -69,7 +87,7 @@
     const spend = inRange.filter(r => (r.k === "purchase" || r.k === "fee") && r.a < 0);
 
     const catMonth = Object.create(null), catCnt = Object.create(null), brandMonth = Object.create(null), brandCnt = Object.create(null);
-    const brandCat = Object.create(null), brandTotal = Object.create(null), brandRefund = Object.create(null), brandN = Object.create(null), brandRows = Object.create(null), catVals = Object.create(null);
+    const brandCat = Object.create(null), brandTotal = Object.create(null), brandRefund = Object.create(null), brandN = Object.create(null), brandRows = Object.create(null), catVals = Object.create(null), catRows = Object.create(null);
     const monthTotal = Object.create(null), monthCnt = Object.create(null), monthCat = Object.create(null);
     const wdSum = new Array(7).fill(0), wdCnt = new Array(7).fill(0);
     const hSum = new Array(24).fill(0), hCnt = new Array(24).fill(0);
@@ -87,6 +105,7 @@
       brandN[r.b] = (brandN[r.b] || 0) + 1;
       push(brandRows, r.b, { t: r.t, iso: r.iso, amt, id: r.id });
       push(catVals, c, amt);
+      push(catRows, c, { t: r.t, amt });
       monthTotal[mm] = (monthTotal[mm] || 0) + amt;
       monthCnt[mm] = (monthCnt[mm] || 0) + 1;
       monthCat[mm] = monthCat[mm] || {}; monthCat[mm][c] = (monthCat[mm][c] || 0) + amt;
@@ -103,6 +122,20 @@
 
     const total = Object.keys(brandTotal).reduce((s, b) => s + brandTotal[b], 0);
 
+    // половины периода — по ДАТЕ (середина), чтобы короткий период не давал
+    // пересекающихся половин и обе половины не содержали весь период
+    const midT = dt(from) + Math.floor((dt(to) - dt(from)) / 2);
+    const halvesOf = rows => {
+      let f = 0, s = 0, fc = 0, sc = 0;
+      rows.forEach(x => { if (x.t <= midT) { f += x.amt; fc += 1; } else { s += x.amt; sc += 1; } });
+      const af = fc ? f / fc : 0, as = sc ? s / sc : 0;
+      return {
+        first: r2(f), second: r2(s), delta: r2(s - f), pct: f > 0 ? r1((s - f) / f * 100) : null,
+        cnt_first: fc, cnt_second: sc, avg_first: r2(af), avg_second: r2(as),
+        check_pct: af > 0 ? r1((as - af) / af * 100) : null,
+      };
+    };
+
     const categories = {};
     SPEND_CATS.forEach(c => {
       const ci = CAT[c];
@@ -116,6 +149,7 @@
         per_month: r2(s / perMonthDiv), per_year: r2(s / perMonthDiv * 12),
         share: total ? r1(s / total * 100) : 0,
         cv: cv(monthly),
+        halves: halvesOf(catRows[ci] || []),
         series: monthly,
         counts: months.map(mm => (catCnt[ci] || {})[mm] || 0),
         series_all: ALL_MONTHS.map(mm => r2((catMonth[ci] || {})[mm] || 0)),
@@ -190,9 +224,13 @@
     };
 
     const WD = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+    // сколько раз каждый день недели встретился в периоде (для «в среднем за день»)
+    const wdDays = [0, 0, 0, 0, 0, 0, 0];
+    for (let ts = dt(from); ts <= dt(to); ts += DAY) wdDays[(new Date(ts).getUTCDay() + 6) % 7] += 1;
     const weekday = WD.map((name, i) => ({
-      wd: name, sum: r2(wdSum[i]), cnt: wdCnt[i],
-      avg: wdCnt[i] ? r2(wdSum[i] / wdCnt[i]) : 0,
+      wd: name, sum: r2(wdSum[i]), cnt: wdCnt[i], days: wdDays[i],
+      avg: wdCnt[i] ? r2(wdSum[i] / wdCnt[i]) : 0,        // средний чек в такой день
+      per_day: wdDays[i] ? r2(wdSum[i] / wdDays[i]) : 0,  // средний расход за такой день
     }));
     const hours = Array.from({ length: 24 }, (_, i) => ({ h: i, sum: r2(hSum[i]), cnt: hCnt[i] }));
 
@@ -237,22 +275,13 @@
     const spikes = months.filter(mm => medMonth && (monthTotal[mm] || 0) > medMonth * 1.3)
       .map(mm => ({ month: mm, spend: r2(monthTotal[mm]), ratio: r2(monthTotal[mm] / medMonth) }));
 
-    const half = Math.floor(months.length / 2);
-    const firstM = new Set(months.slice(0, half)), secondM = new Set(months.slice(half));
     const brandTrend = [];
     Object.keys(brands).forEach(b => {
       const info = brands[b];
       if (info.cnt < 4) return;
-      let f = 0, s = 0;
-      months.forEach(mm => {
-        const v = (brandMonth[b] || {})[mm] || 0;
-        if (firstM.has(mm)) f += v; else if (secondM.has(mm)) s += v;
-      });
-      if (Math.max(f, s) < 2000) return;
-      brandTrend.push({
-        brand: b, cat: info.cat, first: r2(f), second: r2(s), delta: r2(s - f),
-        pct: f > 0 ? r1((s - f) / f * 100) : null,
-      });
+      const h = halvesOf(brandRows[b]);
+      if (Math.max(h.first, h.second) < 2000) return;
+      brandTrend.push({ brand: b, cat: info.cat, first: h.first, second: h.second, delta: h.delta, pct: h.pct });
     });
     brandTrend.sort((a, b) => b.delta - a.delta);
 
@@ -275,19 +304,23 @@
     dups.sort((a, b) => (a.date < b.date ? 1 : -1));
 
     // доходы / инвестиции / переводы
+    // p2p и ext_bank бывают в обе стороны: входящие (a>0) — это пополнения, они идут
+    // в «Заработано», а переводы людям считаем только по исходящим, иначе итог уходит в минус
     const income = {}, invest = {}, p2p = {}, cash = {};
     inRange.forEach(r => {
       const mm = r.mm;
       if ((r.k === "in_in" || r.k === "salary" || r.k === "bonus" || r.k === "cashback" || r.k === "interest") && r.a > 0) income[mm] = (income[mm] || 0) + r.a;
+      else if (r.a > 0 && (r.k === "p2p" || r.k === "ext_bank")) income[mm] = (income[mm] || 0) + r.a;
       else if (r.k === "invest_out" || r.k === "invest_in") invest[mm] = (invest[mm] || 0) + -r.a;
-      else if (r.k === "p2p" || r.k === "ext_bank") p2p[mm] = (p2p[mm] || 0) + -r.a;
-      else if (r.k === "cash_out") cash[mm] = (cash[mm] || 0) + -r.a;
+      else if (r.k === "p2p" || r.k === "ext_bank") p2p[mm] = (p2p[mm] || 0) + (r.a < 0 ? -r.a : 0);
+      else if (r.k === "cash_out") cash[mm] = (cash[mm] || 0) + (r.a < 0 ? -r.a : 0);
     });
 
     const reports = {};
     const brandNames = Object.keys(brandTotal);
     months.forEach(mm => {
-      const cats = SPEND_CATS.map(c => [c, r2((monthCat[mm] || {})[c] || 0)]).sort((x, y) => y[1] - x[1]);
+      // monthCat заполняется по индексу категории (c = catOf(r)), а здесь нужен ключ-имя
+      const cats = SPEND_CATS.map(c => [c, r2((monthCat[mm] || {})[CAT[c]] || 0)]).sort((x, y) => y[1] - x[1]);
       const bs = brandNames.map(b => [b, r2((brandMonth[b] || {})[mm] || 0)]).sort((x, y) => y[1] - x[1]);
       reports[mm] = {
         spend: r2(monthTotal[mm] || 0), cnt: monthCnt[mm] || 0,
@@ -305,13 +338,18 @@
     });
 
     const sumVals = o => r2(Object.keys(o).reduce((s, k) => s + o[k], 0));
+    // дней, в которые реально были расходы — для «средний расход за день» (не путать со средним чеком)
+    const activeDays = new Set(spend.map(r => r.iso)).size;
 
     return {
       label: from === to ? "один день" : from + "…" + to,
       from, to, months, days,
       totals: {
         spend: r2(total), cnt: spend.length,
-        avg: spend.length ? r2(total / spend.length) : 0,
+        avg: spend.length ? r2(total / spend.length) : 0,                    // средний чек = сумма / число покупок
+        per_day: r2(total / days),                                            // средний расход за календарный день
+        per_day_active: r2(total / (activeDays || 1)),                        // по дням, когда были расходы
+        active_days: activeDays,
         per_month: r2(total / perMonthDiv), per_year: r2(total / perMonthDiv * 12),
         income: sumVals(income), invest: sumVals(invest), p2p: sumVals(p2p), cash: sumVals(cash),
       },
@@ -333,13 +371,18 @@
 
   function profileOf(b) {
     const tot = b.totals.spend;
-    const regTotal = b.recurring.reduce((s, r) => s + r.yearly, 0);
+    // доля регулярных считается за ТОТ ЖЕ период: сумма регулярных списаний / все расходы периода.
+    // Годовую оценку (yearly) в числитель брать нельзя — за 20 дней она завышала долю в разы.
+    const regPeriod = b.recurring.reduce((s, r) => s + (r.total || 0), 0);
+    const regYear = b.days ? regPeriod / (b.days / 30.4375) * 12 : 0;
+    const regShare = tot ? Math.min(100, regPeriod / tot * 100) : 0;
     const brandTotals = Object.keys(b.brands).map(k => b.brands[k].total).sort((x, y) => y - x);
     const hhi = tot ? brandTotals.reduce((s, v) => s + (v / tot) ** 2, 0) * 10000 : 0;
     return {
-      regular_share: tot ? r1(regTotal / tot * 100) : 0,
-      variable_share: tot ? r1(100 - regTotal / tot * 100) : 0,
-      regular_yearly: r2(regTotal),
+      regular_share: r1(regShare),
+      variable_share: r1(100 - regShare),
+      regular_period: r2(regPeriod),
+      regular_yearly: r2(regYear),
       hhi: Math.round(hhi),
       top10_share: tot ? r1(brandTotals.slice(0, 10).reduce((s, v) => s + v, 0) / tot * 100) : 0,
       stability_cv: (function () { const v = cv(b.series.total); return v === null || v === undefined ? null : r2(v); })(),
@@ -440,7 +483,7 @@
   }
 
   window.ENGINE = {
-    ROWS, ALL_MONTHS, CATS, CAT, SPEND_CATS, CONSUMPTION,
+    ROWS, ALL_MONTHS, CATS, CAT, SPEND_CATS, CONSUMPTION, YEARS,
     computeBlock, buildRecs, totalSaving, profileOf, median, cv, r1, r2,
   };
 })();

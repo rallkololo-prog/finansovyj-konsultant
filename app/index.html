@@ -42,6 +42,20 @@
       </div>
     </header>
     <div id="view"></div>
+<script>
+/* 7728009: если скрипт не смог даже запуститься (старый WebView, обрыв загрузки),
+   человек видит объяснение, а не пустой экран с вечной загрузкой */
+window.addEventListener("error", function (e) {
+  var v = document.getElementById("view");
+  if (!v || v.getAttribute("data-fatal") === "1") return;
+  v.setAttribute("data-fatal", "1");
+  v.innerHTML = '<div class="card"><div class="section-head"><h2>Приложение не запустилось</h2></div>' +
+    '<div class="t-small t-muted" style="line-height:1.6">Похоже, браузер слишком старый для этого приложения ' +
+    '(нужен Chrome 80+ или Safari 13+). Обновите браузер или откройте ссылку в Chrome / Safari.<br><br>' +
+    'Техническая причина: ' + String((e && e.message) || "неизвестная ошибка") + '</div></div>';
+});
+</script>
+
     <footer class="foot">
       Все расчёты построены только на операциях из выписки. Банковская выписка не знает, что было куплено,
       поэтому категории — это предположения по названиям магазинов, а не факты.
@@ -75,5 +89,20 @@
 <script src="pwa.js"></script>
 <script src="vendor/vk-bridge.min.js"></script>
 <script src="vk.js"></script>
+<script>
+/* 7728009: страховка от бесконечной загрузки на Android. Если через 8 секунд
+   приложение не отрисовало ни одной страницы — показываем фолбэк с кнопкой. */
+(function () {
+  setTimeout(function () {
+    if (window.__boot && window.__boot.done) return;
+    var v = document.getElementById("view");
+    if (!v || v.children.length) return;
+    v.innerHTML = '<div class="card"><div class="section-head"><h2>Приложение не запустилось</h2></div>' +
+      '<div class="t-small t-muted">Похоже, браузеру не хватило памяти или запуск заблокирован. ' +
+      'Данные остаются только на этом устройстве.</div>' +
+      '<div style="margin-top:12px"><button class="btn" onclick="location.reload()">Попробовать снова</button></div></div>';
+  }, 8000);
+})();
+</script>
 </body>
 </html>

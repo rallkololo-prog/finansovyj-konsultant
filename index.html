@@ -524,6 +524,20 @@ html, body { overflow-x: hidden; }
       </div>
     </header>
     <div id="view"></div>
+<script>
+/* 7728009: если скрипт не смог даже запуститься (старый WebView, обрыв загрузки),
+   человек видит объяснение, а не пустой экран с вечной загрузкой */
+window.addEventListener("error", function (e) {
+  var v = document.getElementById("view");
+  if (!v || v.getAttribute("data-fatal") === "1") return;
+  v.setAttribute("data-fatal", "1");
+  v.innerHTML = '<div class="card"><div class="section-head"><h2>Приложение не запустилось</h2></div>' +
+    '<div class="t-small t-muted" style="line-height:1.6">Похоже, браузер слишком старый для этого приложения ' +
+    '(нужен Chrome 80+ или Safari 13+). Обновите браузер или откройте ссылку в Chrome / Safari.<br><br>' +
+    'Техническая причина: ' + String((e && e.message) || "неизвестная ошибка") + '</div></div>';
+});
+</script>
+
     <footer class="foot">
       Все расчёты построены только на операциях из выписки. Банковская выписка не знает, что было куплено,
       поэтому категории — это предположения по названиям магазинов, а не факты.
@@ -574,9 +588,28 @@ html, body { overflow-x: hidden; }
     return new Uint8Array(buf);
   }
 
+  // Разбор денежной строки из PDF: «100,00 ₽», «1 234,56», «-1 234,56», «(100,00)».
+  // Десятичный разделитель — последний из «,» и «.», остальные считаются тысячными,
+  // иначе из «100,00 ₽» получалось 1000000. Даты (18.12.2027) суммами не считаются.
   function parseAmount(s) {
-    const m = /[-+]?\d+(?:\.\d+)?/.exec(s);
-    return m ? parseFloat(m[0]) : null;
+    if (s == null) return null;
+    let t = String(s).replace(/[\u2212\u2013\u2014]/g, "-").replace(/\b\d{2}\.\d{2}\.\d{4}\b/g, " ");
+    const m = /([-+]?)\s*(\(\s*)?(\d[\d \u00a0\u202f]*(?:[.,]\d+)?)(\s*\))?/.exec(t);
+    if (!m) return null;
+    let raw = m[3].replace(/[\s\u00a0\u202f]/g, "");
+    const comma = raw.lastIndexOf(","), dot = raw.lastIndexOf(".");
+    if (comma >= 0 && dot >= 0) {
+      raw = comma > dot ? raw.replace(/\./g, "").replace(",", ".") : raw.replace(/,/g, "");
+    } else if (comma >= 0 || dot >= 0) {
+      const sep = comma >= 0 ? "," : ".";
+      const parts = raw.split(sep);
+      if (parts.length > 2) raw = parts.join("");
+      else if (parts[1].length === 3 && parts[0].length > 1) raw = parts.join("");
+      else raw = parts.join(".");
+    }
+    const v = parseFloat(raw);
+    if (!isFinite(v)) return null;
+    return (m[1] === "-" || (m[2] && m[1] !== "+")) ? -v : v;
   }
 
   async function read(arrayBuffer) {
@@ -586,10 +619,10 @@ html, body { overflow-x: hidden; }
     const streams = new Map();       // num -> Uint8Array (распакованный stream)
 
     // 1. все объекты
-    const re = /(?<![0-9])(\d+)\s+(\d+)\s+obj\b/g;
+    const re = /(^|[^0-9])(\d+)\s+(\d+)\s+obj\b/g;   // без lookbehind: старые WebView его не понимают
     let m;
     while ((m = re.exec(src))) {
-      const num = parseInt(m[1], 10);
+      const num = parseInt(m[2], 10);
       const start = re.lastIndex;
       const end = src.indexOf("endobj", start);
       if (end < 0) continue;
@@ -935,8 +968,8 @@ html, body { overflow-x: hidden; }
     return out;
   }
 
-  g.PDFREAD = { read };
-  if (typeof module !== "undefined" && module.exports) module.exports = { read };
+  g.PDFREAD = { read, parseAmount };
+  if (typeof module !== "undefined" && module.exports) module.exports = { read, parseAmount };
 })(typeof globalThis !== "undefined" ? globalThis : this);
 
 </script>
@@ -948,6 +981,12 @@ html, body { overflow-x: hidden; }
 
   const WORD = "0-9a-zа-яё_";
 
+  // старые WebView (Android 6-7) не знают lookbehind — тогда границы слова
+  // эмулируем через (?:^|[^…]), чтобы приложение не падало при запуске
+  const HAS_LOOKBEHIND = (function () {
+    try { new RegExp("(?<=x)y"); return true; } catch (e) { return false; }
+  })();
+
   // Python-совместимый \b: в JS \b не понимает кириллицу, поэтому заменяем
   // на границы по классу символов (начало слова → lookbehind, конец → lookahead).
   function reFrom(py) {
@@ -956,7 +995,9 @@ html, body { overflow-x: hidden; }
       if (py[i] === "\\" && py[i + 1] === "b") {
         const before = out.replace(/\s+$/, "");
         const atStart = before === "" || /[|(^[]$/.test(before);
-        out += atStart ? `(?<![${WORD}])` : `(?![${WORD}])`;
+        out += atStart
+          ? (HAS_LOOKBEHIND ? `(?<![${WORD}])` : `(?:^|[^${WORD}])`)
+          : `(?![${WORD}])`;
         i += 2;
         continue;
       }
@@ -1195,33 +1236,143 @@ window.__DEMO = {"meta":{"categories":["Продукты","Кофе и фаст�
   const DATE_RE = /^\d{2}\.\d{2}\.\d{4}$/;
   const TIME_RE = /^\d{2}:\d{2}$/;
 
-  const num = s => {
+  // «01.02.2027» -> «2027-02-01» (для сравнения дат), «» если дата битая
+  function isoDate(dmy) {
+    const s = String(dmy == null ? "" : dmy);
+    if (!DATE_RE.test(s)) return "";
+    return s.slice(6, 10) + "-" + s.slice(3, 5) + "-" + s.slice(0, 2);
+  }
+  function isoDateOf(d) {
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+
+  // ---------- разбор сумм ----------
+  // Один разборщик на весь файл. Понимает «100,00 ₽», «1 234,56», «1 234 567,89»,
+  // «-1 234,56», «+500,00», «100.00», «(100,00)», юникодный минус, неразрывные и
+  // узкие пробелы, «руб.», кавычки. Даты вида 18.12.2027 суммами не считаются:
+  // они вырезаются до разбора, иначе из «18.12.2027» получается 18.12.
+  const AMT_RE = /([-+\u2212])?\s*(\(\s*)?(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?|\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(\s*\))?/g;
+  const MONEY_CLIP = /₽|руб\.?|р\.|RUB/gi;
+  const DATE_CLIP = /\b\d{2}\.\d{2}\.\d{4}\b/g;
+
+  // «1 234,56» / «1.234,56» / «1,234.56» / «100,00» -> число.
+  // Десятичный разделитель — последний из встреченных, остальные считаются тысячными.
+  function toNumber(raw) {
+    let s = String(raw).replace(/[\s\u00a0\u202f\u2009]/g, "");
+    const comma = s.lastIndexOf(","), dot = s.lastIndexOf(".");
+    if (comma >= 0 && dot >= 0) {
+      s = comma > dot ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
+    } else if (comma >= 0 || dot >= 0) {
+      const sep = comma >= 0 ? "," : ".";
+      const parts = s.split(sep);
+      if (parts.length > 2) s = parts.join("");                                   // 1.234.567 — тысячи
+      else if (parts[1].length === 3 && parts[0].length > 1) s = parts.join("");  // 1,234 — тысяча
+      else s = parts.join(".");                                                   // 100,00 и 1,5
+    }
+    const v = parseFloat(s);
+    return isFinite(v) ? v : null;
+  }
+
+  // { v, positive, negative, explicit } или null. Знак в тексте необязателен:
+  // что значит сумма без знака — решает вызывающий код (в Сбере это расход).
+  function moneyParts(s) {
     if (s == null) return null;
-    const t = String(s).replace(/[\s\u00a0\u202f]/g, "").replace(/[₽$€]/g, "").replace(",", ".");
-    const m = /[-+]?\d+(?:\.\d+)?/.exec(t);
-    return m ? parseFloat(m[0]) : null;
-  };
+    let t = String(s).replace(/[\u2212\u2013\u2014]/g, "-");
+    t = t.replace(DATE_CLIP, " ").replace(MONEY_CLIP, " ");
+    AMT_RE.lastIndex = 0;
+    let m;
+    while ((m = AMT_RE.exec(t))) {
+      // «10:30» — это время, а не сумма: пропускаем цифры вплотную к двоеточию
+      const before = t.charAt(m.index - 1), after = t.charAt(m.index + m[0].length);
+      if (before === ":" || after === ":") continue;
+      const v = toNumber(m[3]);
+      if (v == null) continue;
+      const paren = !!m[2] || !!m[4];
+      return {
+        v: v,
+        positive: m[1] === "+",
+        negative: m[1] === "-" || (paren && m[1] !== "+"),
+        explicit: !!(m[1] || paren),
+      };
+    }
+    return null;
+  }
+
+  // сумма со знаком, как записана в тексте: «-100,00» -> -100, «100,00» -> 100
+  function money(s) {
+    const p = moneyParts(s);
+    return p ? (p.negative ? -p.v : p.v) : null;
+  }
+
+  const num = money;
 
   // ---------- определение банка ----------
-  function detect(pages) {
-    // Шапка первой страницы надёжнее любого упоминания в описаниях:
-    // в выписке Т-Банка встречается «перевод на Сбербанк», и это не повод считать её сберовской.
-    const first = pages[0] || { runs: [] };
-    let head = "";
-    if (first.runs.length) {
-      const maxY = first.runs.reduce((m, r) => Math.max(m, r.y), -1e9);
-      head = first.runs.filter(r => r.y > maxY - 260).map(r => r.t).join(" ").toLowerCase();
-    }
-    const sberHead = /сбербанк|сбер\b/.test(head);
-    const tbHead = /т-банк|тбанк|тинькофф|tbank/.test(head);
-    if (sberHead && !tbHead) return "sber";
-    if (tbHead && !sberHead) return "tb";
+  // Банк определяется по шапке документа, а не по словам из описаний операций:
+  // в выписке Т-Банка почти всегда есть «перевод на Сбербанк», и это не повод
+  // считать её сберовской. Поэтому берём только текст выше первой строки-операции.
+  // В JS \b считается по латинице, поэтому для кириллицы границы слова заданы явно.
+  const TB_MARK = /т-?банк|тинькофф|tinkoff|tbank/;
+  const SBER_MARK = /сбербанк|сбер(?![а-яё])/;
+  const TB_TITLE = /справка о движении средств/;
+  const SBER_TITLE = /выписка по сч[её]ту/;
 
-    // если в шапке ничего не нашли — считаем упоминания на первых страницах
-    const all = pages.slice(0, 3).map(p => p.runs.map(r => r.t).join(" ")).join(" ").toLowerCase();
-    const nSber = (all.match(/сбербанк/g) || []).length;
-    const nTb = (all.match(/т-банк|тбанк|тинькофф|tbank/g) || []).length;
-    if (nSber || nTb) return nSber > nTb ? "sber" : "tb";
+  // y самой верхней строки-операции (слева дата, рядом время) или null
+  function firstOpY(page) {
+    const rows = new Map();
+    for (const r of page.runs || []) {
+      const y = Math.round(r.y * 10) / 10;
+      if (!rows.has(y)) rows.set(y, []);
+      rows.get(y).push(r);
+    }
+    let cut = null;
+    rows.forEach(list => {
+      const sorted = list.slice().sort((a, b) => a.x - b.x);
+      const first = sorted[0] ? String(sorted[0].t).trim() : "";
+      if (!/^\d{2}\.\d{2}\.\d{4}/.test(first)) return;
+      if (!sorted.some(r => r.x < 220 && TIME_RE.test(String(r.t).trim()))) return;
+      const y = sorted[0].y;
+      if (cut == null || y > cut) cut = y;
+    });
+    return cut;
+  }
+
+  function headerText(page) {
+    const cut = firstOpY(page);
+    const runs = page.runs || [];
+    return (cut == null ? runs : runs.filter(r => r.y > cut + 1)).map(r => r.t).join(" ").toLowerCase();
+  }
+
+  function headerScores(text) {
+    return {
+      tb: (TB_TITLE.test(text) ? 3 : 0) + (TB_MARK.test(text) ? 2 : 0),
+      sber: (SBER_TITLE.test(text) ? 3 : 0) + (SBER_MARK.test(text) ? 2 : 0),
+    };
+  }
+
+  function detect(pages) {
+    const list = pages || [];
+    const head = headerText(list[0] || { runs: [] });
+    let s = headerScores(head);
+    // шапка первой страницы ничем не выдала банк — смотрим шапки первых трёх страниц,
+    // по-прежнему без строк операций
+    if (!s.tb && !s.sber) {
+      for (const p of list.slice(1, 3)) {
+        const x = headerScores(headerText(p));
+        s = { tb: s.tb + x.tb, sber: s.sber + x.sber };
+      }
+    }
+    if (s.tb > s.sber) return "tb";
+    if (s.sber > s.tb) return "sber";
+    // ничья: явный заголовок документа весит больше простых упоминаний
+    if (TB_TITLE.test(head)) return "tb";
+    if (SBER_TITLE.test(head)) return "sber";
+    // последняя попытка: упоминания по всему документу, но только при явном перевесе,
+    // иначе одно слово «Сбербанк» в описании операции снова перевернёт банк
+    const all = list.slice(0, 4).map(p => (p.runs || []).map(r => r.t).join(" ")).join(" ").toLowerCase();
+    const nTb = (all.match(/т-?банк|тинькофф|tinkoff|tbank/g) || []).length;
+    const nSber = (all.match(/сбербанк|сбер(?![а-яё])/g) || []).length;
+    if (nTb >= 2 && nTb > nSber * 2) return "tb";
+    if (nSber >= 2 && nSber > nTb * 2) return "sber";
     return "unknown";
   }
 
@@ -1267,47 +1418,41 @@ window.__DEMO = {"meta":{"categories":["Продукты","Кофе и фаст�
 
   // ---------- Сбер ----------
   function parseSber(pages) {
-    const AMT_ANY = /([+-]?)\s*(\d[\d\s\u00a0]*)[.,](\d{2})(?!\d)/g;
-    const SIG = /сведения о сертификате|документ подписан|проверить подпись|электронн\S* подпис|владелец сертификата|действителен с/i;
+    // Блок «Сведения о сертификате электронной подписи» идёт после таблицы операций.
+    // Его строки (номер сертификата, «действителен с … по …», хеш) операциями не являются,
+    // а даты оттуда не должны попадать ни в операции, ни в период выписки.
+    const SIG = /сведения о сертификате|сертификат[а-я]* (?:электронной )?подпис|владелец сертификата|документ подписан|проверит[а-я]* подпис|электронн[а-я]* подпис|действител[а-я]* с/i;
     const ops = [];
 
-    const MONEY_RUN = /^([+-]?)\s*(\d[\d\s\u00a0]*)[.,](\d{2})\s*(₽|RUB|руб\.?)?\s*$/i;
-
+    // фрагмент целиком является денежной суммой (может быть со знаком и «₽»)
     function runMoney(r) {
-      const t = String(r.t || "").replace(/\u00a0/g, " ").trim();
-      const m = MONEY_RUN.exec(t);
-      if (!m) return null;
-      const sign = m[1] === "+" ? 1 : -1;
-      const v = parseFloat(m[2].replace(/[\s\u00a0]/g, "") + "." + m[3]);
-      return isFinite(v) ? sign * v : null;
+      const t = String(r.t == null ? "" : r.t).trim();
+      if (!t) return null;
+      const p = moneyParts(t);
+      if (!p || p.v < 0.01) return null;
+      const rest = t.replace(DATE_CLIP, " ")
+        .replace(MONEY_CLIP, " ")
+        .replace(/[+\-\u2212(),.«»"'`\d\s\u00a0\u202f]/g, "")
+        .trim();
+      if (rest) return null;                       // в фрагменте есть ещё текст — это не сумма
+      // в Сбере сумма без знака — расход; «+» — поступление
+      return p.positive ? p.v : -p.v;
     }
 
     function amountFrom(line) {
-      // 1) сначала пробуем отдельные фрагменты в правой части: там сумма операции
-      const right = line.filter(r => r.x >= 430);
-      for (const r of right) {
+      // Сумма операции стоит левее остатка по счёту, поэтому смотрим два последних фрагмента
+      // строки и берём самый левый денежный: остаток (если он есть) правее.
+      const pool = line.slice(-2);
+      for (const r of pool) {
         const v = runMoney(r);
-        if (v != null && Math.abs(v) >= 0.01) return v;
+        if (v != null) return v;
       }
-      // 2) если фрагмент оказался склеенным («100,00 ₽ -5 000,00»), разбираем текст целиком,
-      //    но берём самый левый денежный фрагмент — это сумма операции, а не остаток
-      const pool = right.length ? right : line.slice(-2);
-      const text = pool.map(r => r.t).join(" ")
-        .replace(/\u00a0/g, " ")
-        .replace(/\s*(₽|RUB|руб\.?)\s*$/i, "")
-        .replace(/\s+/g, " ");
-      AMT_ANY.lastIndex = 0;
-      const first = AMT_ANY.exec(text);
-      if (first) {
-        const sign = first[1] === "+" ? 1 : -1;
-        const v = parseFloat(first[2].replace(/[\s\u00a0]/g, "") + "." + first[3]);
-        if (isFinite(v)) return sign * v;
-      }
-      const intOnly = /([+-]?)\s*(\d[\d\s]*)\s*$/.exec(text);
-      if (!intOnly) return null;
-      const sign0 = intOnly[1] === "+" ? 1 : -1;
-      const iv = parseFloat(intOnly[2].replace(/[\s\u00a0]/g, ""));
-      return isFinite(iv) ? sign0 * iv : null;
+      // если фрагмент оказался склеенным («100,00 ₽ -5 000,00»), разбираем текст целиком,
+      // но берём самый левый денежный фрагмент — это сумма операции, а не остаток
+      const text = pool.map(r => r.t).join(" ");
+      const p = moneyParts(text);
+      if (!p || p.v < 0.01) return null;
+      return (p.positive ? 1 : -1) * p.v;
     }
 
     for (const page of pages) {
@@ -1326,29 +1471,38 @@ window.__DEMO = {"meta":{"categories":["Продукты","Кофе и фаст�
 
       const pick = (line, lo, hi) => line.filter(r => r.x >= lo && r.x < hi).map(r => r.t).join(" ").trim();
       let op = null;
+      let inSig = false;                     // внутри блока сертификата ЭП — это не операции
       for (const line of lines) {
         const lineText = line.map(r => r.t).join(" ");
-        // подпись ЭП и служебные блоки идут после операций: дальше по странице уже не операции
-        if (SIG.test(lineText)) break;
-
         const d = pick(line, 40, 90), t = pick(line, 90, 140), cat = pick(line, 140, 455);
-        if (DATE_RE.test(d) && TIME_RE.test(t)) {
+        const isOp = DATE_RE.test(d) && TIME_RE.test(t);
+        if (isOp) {
+          // снова пошла таблица операций: блок ЭП закончился
+          inSig = false;
           const amount = amountFrom(line);
           if (amount == null) continue;
           op = { op_date: d, op_time: t, category_raw: cat, amount: Math.round(amount * 100) / 100, desc: "" };
           ops.push(op);
-        } else if (op) {
+          continue;
+        }
+        if (SIG.test(lineText)) { inSig = true; continue; }
+        if (inSig) continue;                 // номер сертификата, «с … по …», хеш — не операции
+        // итоги и колонтитулы после таблицы не дописываем в описание последней операции
+        if (/^\s*(итого|всего|остаток|страница)(?=\s|$|:)/i.test(lineText)) { op = null; continue; }
+        if (op) {
           const desc = pick(line, 140, 620);
           if (desc) op.desc = (op.desc + " " + desc).trim();
         }
       }
     }
-    // защита от мусорных дат из сертификата и будущих периодов
-    const today = new Date();
-    const limit = today.getFullYear() + 1;
+    // защита от мусорных дат: сертификат ЭП, опечатки, «2118» год и будущие периоды
+    const futureIso = isoDateOf(new Date(Date.now() + 3 * 86400000));
     return ops.filter(o => {
-      const y = +o.op_date.slice(6, 10);
-      return y >= 2000 && y <= limit;
+      const iso = isoDate(o.op_date);
+      if (!iso || iso < "2000-01-01") return false;
+      // в выписке не может быть операций из будущего — это реквизиты сертификата
+      if (iso > futureIso) return false;
+      return true;
     }).map(o => {
       let d = o.desc.replace(/\s+/g, " ").trim();
       d = d.replace(/\s*В сумму операции включена комиссия [\d,\s]+руб\.?/g, "").trim();
@@ -1389,7 +1543,9 @@ window.__DEMO = {"meta":{"categories":["Продукты","Кофе и фаст�
     return rebuild(tx, [{ id: srcId, name: bank === "sber" ? "Сбер" : "Т-Банк", card: "" }]);
   }
 
-  // Пересборка meta/years по готовому массиву операций (для объединения двух банков)
+  // Пересборка meta/years по готовому массиву операций (для объединения двух банков).
+  // Период считается по самим операциям, а не по шапке документа: в шапке выписки
+  // Сбера бывают даты сертификата ЭП, и они не должны растягивать период.
   function rebuild(tx, sources) {
     tx.sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : (a[1] * 60 + a[2]) < (b[1] * 60 + b[2]) ? 1 : -1));
     const years = {};
@@ -1404,46 +1560,184 @@ window.__DEMO = {"meta":{"categories":["Продукты","Кофе и фаст�
       years[y].income = Math.round(years[y].income * 100) / 100;
     });
     const months = Array.from(new Set(tx.map(t => t[0].slice(0, 7)))).sort();
-    const from = months[0] + "-01";
-    const lastMonth = months[months.length - 1];
-    const maxDay = tx.filter(t => t[0].slice(0, 7) === lastMonth).reduce((m, t) => Math.max(m, +t[0].slice(8, 10)), 1);
-    const to = lastMonth + "-" + String(maxDay).padStart(2, "0");
-    const srcs = sources.map(s => Object.assign({}, s, { count: tx.filter(t => t[8] === (s.id === "sber" ? 1 : 0)).length }));
+    const from = months.length ? months[0] + "-01" : "";
+    let to = "";
+    for (const t of tx) if (t[0] > to) to = t[0];
+    const srcs = (sources || []).map(s => Object.assign({}, s, { count: tx.filter(t => t[8] === (s.id === "sber" ? 1 : 0)).length }));
     // активный период: последние 10 месяцев (как в демо), но не раньше начала данных
-    const lastIdx = months.length - 1;
-    const actIdx = Math.max(0, lastIdx - 9);
-    const active = [months[actIdx] + "-01", to];
-    let tx_count = tx.length;
+    const actIdx = Math.max(0, months.length - 10);
+    const active = months.length ? [months[actIdx] + "-01", to] : ["", ""];
     return {
       meta: {
         categories: CATS, spend_cats: SPEND_CATS, consumption: CONSUMPTION,
         months_all: months, period: [from, to], active: active, sources: srcs,
-        tx_count: tx_count, balance: null, imported: true,
+        tx_count: tx.length, balance: null, imported: true, demo: false,
       },
       tx, years,
     };
   }
 
+  // ---------- период, проверки и объединение наборов ----------
+  function periodOf(fin) {
+    const p = fin && fin.meta && fin.meta.period;
+    if (!p || !p[0] || !p[1]) return null;
+    return [p[0], p[1]];
+  }
+
+  function periodsOverlap(a, b) {
+    if (!a || !b) return false;
+    return a[0] <= b[1] && b[0] <= a[1];
+  }
+
+  // Понятная проверка периода вместо исключения из недр пересчёта: движок считает
+  // дни и месяцы как разницу дат, и на перевёрнутом периоде выдаёт мусор или падает.
+  function checkPeriod(from, to) {
+    if (!from || !to) {
+      return { ok: false, message: "Не выбран период: укажите дату начала и дату окончания." };
+    }
+    if (from > to) {
+      return {
+        ok: false,
+        message: "Дата начала периода (" + from + ") позже даты окончания (" + to + "). Проставьте даты в правильном порядке.",
+      };
+    }
+    return { ok: true, from: from, to: to };
+  }
+
+  // Быстрая проверка готового набора: её результат можно показать пользователю,
+  // и по нему решить, заменять ли текущие данные (атомарность импорта).
+  function finProblems(fin) {
+    const out = [];
+    if (!fin || !fin.meta || !Array.isArray(fin.tx)) return ["в файле нет операций"];
+    const meta = fin.meta;
+    const cats = meta.categories || [];
+    if (!cats.length) out.push("не найден список категорий");
+    const period = periodOf(fin);
+    if (!period) out.push("не удалось определить период выписки");
+    else if (period[0] > period[1]) out.push("дата начала периода позже даты окончания");
+    let bad = 0;
+    for (const t of fin.tx) {
+      if (!Array.isArray(t) || t.length < 9) { bad++; continue; }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(t[0])) { bad++; continue; }
+      if (!isFinite(t[3]) || Math.abs(t[3]) < 0.01) { bad++; continue; }
+      if (!(t[5] >= 0 && t[5] < cats.length)) { bad++; continue; }
+      if (period && (t[0] < period[0] || t[0] > period[1])) bad++;
+    }
+    if (bad) out.push("операций с ошибками: " + bad);
+    return out;
+  }
+
+  // Ключ операции для поиска дублей: дата + время + сумма + вид + описание.
+  function txKey(t) {
+    const desc = String(t[7] == null ? "" : t[7]).toLowerCase()
+      .replace(/ё/g, "е").replace(/[^0-9a-zа-я]+/g, " ").trim();
+    return t[0] + "|" + t[1] + ":" + t[2] + "|" + (Math.round(t[3] * 100) / 100).toFixed(2) + "|" + t[6] + "|" + desc;
+  }
+
+  // Объединение без дублей. Внутри одного файла одинаковые операции сохраняются
+  // (две честные покупки в одну минуту), а повторы между файлами отбрасываются.
+  function mergeTx(base, add) {
+    const out = (base || []).slice();
+    const have = {};
+    out.forEach(t => { const k = txKey(t); have[k] = (have[k] || 0) + 1; });
+    const seen = {};
+    (add || []).forEach(t => {
+      const k = txKey(t);
+      const n = seen[k] || 0;
+      seen[k] = n + 1;
+      if (n < (have[k] || 0)) return;      // такой дубль уже есть в текущих данных
+      out.push(t);
+    });
+    return out;
+  }
+
+  // mode: "replace" — новые данные полностью вытесняют старые (в т.ч. демо),
+  //       "merge"   — объединить два набора без дублей.
+  function mergeFin(prev, next, mode) {
+    if (mode !== "merge" || !prev) return next;
+    const tx = mergeTx(prev.tx, next.tx);
+    const sources = [];
+    ((prev.meta && prev.meta.sources) || []).forEach(s => sources.push(Object.assign({}, s)));
+    ((next.meta && next.meta.sources) || []).forEach(s => {
+      if (!sources.filter(x => x.id === s.id).length) sources.push(Object.assign({}, s));
+    });
+    return rebuild(tx, sources);
+  }
+
+  // Демо-набор узнаётся по пометке meta.demo и по выдуманным операциям «… MOCK CITY»:
+  // его нельзя подмешивать к настоящей выписке.
+  function isDemoDataset(fin) {
+    const meta = fin && fin.meta;
+    if (!meta || !Array.isArray(fin.tx) || !fin.tx.length) return false;
+    if (meta.demo === true) return true;
+    let mock = 0;
+    for (const t of fin.tx) if (/MOCK CITY/i.test(String(t[7] || ""))) mock++;
+    return mock >= fin.tx.length * 0.9;
+  }
+
+  // Предупреждение для второго файла: пересекаются ли периоды и сколько операций совпадает.
+  // Возвращает готовый текст, чтобы экран импорта мог спросить «заменить или объединить».
+  function overlapNotice(prev, next) {
+    const a = periodOf(prev), b = periodOf(next);
+    const overlap = !!(a && b && periodsOverlap(a, b));
+    let dup = 0;
+    if (prev && next) {
+      const have = {}, seen = {};
+      for (const t of prev.tx) { const k = txKey(t); have[k] = (have[k] || 0) + 1; }
+      for (const t of next.tx) {
+        const k = txKey(t), n = seen[k] || 0;
+        seen[k] = n + 1;
+        if (n < (have[k] || 0)) dup++;
+      }
+    }
+    const dm = (iso) => iso.slice(8, 10) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4);
+    let message = "";
+    if (overlap) {
+      message = "Периоды выписок пересекаются: " + dm(a[0]) + "–" + dm(a[1]) + " и " + dm(b[0]) + "–" + dm(b[1]) + ".";
+      if (dup) message += " Совпадающих операций: " + dup + ".";
+      message += " Заменить текущие данные или объединить без дублей?";
+    } else if (dup) {
+      message = "Нашлись те же операции, что уже загружены (" + dup + "). Заменить текущие данные или объединить без дублей?";
+    }
+    return { overlap, duplicates: dup, message };
+  }
+
   async function importFile(arrayBuffer, onStep) {
     const step = onStep || (() => { });
     step("читаю PDF…");
-    const pages = await g.PDFREAD.read(arrayBuffer);
+    let pages;
+    try {
+      pages = await g.PDFREAD.read(arrayBuffer);
+    } catch (e) {
+      throw new Error("Не удалось прочитать PDF: " + ((e && e.message) || e) + ". Файл не изменён, прежние данные на месте.");
+    }
     step("определяю банк…");
     const bank = detect(pages);
     if (bank === "unknown") {
-      throw new Error("Это выписка другого банка. Сейчас поддерживаются только Т-Банк и Сбер.");
+      throw new Error("Это выписка другого банка. Сейчас поддерживаются только Т-Банк и Сбер. Файл не изменён, прежние данные на месте.");
     }
     step(bank === "sber" ? "разбираю выписку Сбера…" : "разбираю выписку Т-Банка…");
     const rows = bank === "sber" ? parseSber(pages) : parseTb(pages);
     if (!rows.length) {
-      throw new Error("Файл прочитан, но ни одной операции не нашёл. Похоже, это не та выписка: сейчас работают только Т-Банк и Сбер.");
+      throw new Error("Файл прочитан, но ни одной операции не нашёл. Похоже, это не та выписка: сейчас работают только Т-Банк и Сбер. Прежние данные на месте.");
     }
     step("раскладываю по категориям…");
     const fin = toFin(rows, bank);
+    // сначала проверяем результат целиком — и только потом отдаём его наружу,
+    // чтобы вызывающий код мог заменить данные одной операцией
+    const problems = finProblems(fin);
+    if (problems.length) {
+      throw new Error("В выписке что-то не так: " + problems.slice(0, 3).join("; ") + ". Файл не изменён, прежние данные на месте.");
+    }
     return { bank, pages: pages.length, rows: rows.length, fin };
   }
 
-  g.IMPORT = { importFile, detect, parseTb, parseSber, toFin, rebuild, CATS };
+  g.IMPORT = {
+    importFile, detect, parseTb, parseSber, toFin, rebuild, CATS,
+    money, moneyParts, toNumber, isoDate,
+    checkPeriod, periodOf, periodsOverlap, overlapNotice, finProblems,
+    txKey, mergeTx, mergeFin, isDemoDataset,
+  };
   if (typeof module !== "undefined" && module.exports) module.exports = g.IMPORT;
 })(typeof globalThis !== "undefined" ? globalThis : this);
 
@@ -1546,6 +1840,24 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
   const r2 = x => Math.round(x * 100) / 100;
   const r1 = x => Math.round(x * 10) / 10;
 
+  // годовые итоги для таблицы «покупательские привычки по годам»: в расходы и число
+  // покупок попадают только покупки и комиссии, переводы людям (p2p) — отдельной колонкой
+  const YEARS = Object.create(null);
+  ROWS.forEach(r => {
+    const y = r.iso.slice(0, 4);
+    const v = YEARS[y] = YEARS[y] || { spend: 0, cnt: 0, income: 0, invest: 0, p2p: 0, cash: 0 };
+    if (r.a < 0 && (r.k === "purchase" || r.k === "fee")) { v.spend += -r.a; v.cnt += 1; }
+    else if (r.a > 0 && (r.k === "in_in" || r.k === "salary" || r.k === "bonus" || r.k === "cashback" || r.k === "interest")) v.income += r.a;
+    if (r.a < 0 && (r.k === "invest_out" || r.k === "invest_in")) v.invest += -r.a;
+    if (r.a < 0 && (r.k === "p2p" || r.k === "ext_bank")) v.p2p += -r.a;
+    if (r.a < 0 && r.k === "cash_out") v.cash += -r.a;
+  });
+  Object.keys(YEARS).forEach(y => {
+    const v = YEARS[y];
+    v.spend = r2(v.spend); v.income = r2(v.income);
+    v.invest = r2(v.invest); v.p2p = r2(v.p2p); v.cash = r2(v.cash);
+  });
+
   // overrides: {brand: catName} — подтверждённые пользователем категории
   function computeBlock(from, to, overrides, srcFilter) {
     overrides = overrides || {};
@@ -1557,7 +1869,7 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
     const catOf = r => (typeof ovc[r.b] === "number" ? ovc[r.b] : r.ci);
 
     const months = monthsBetween(from, to);
-    const days = Math.round((dt(to) - dt(from)) / DAY) + 1;
+    const days = Math.max(1, Math.round((dt(to) - dt(from)) / DAY) + 1);
     const perMonthDiv = days / 30.4375;
 
     const srcOk = r => !srcFilter || srcFilter === "all" || (srcFilter === "tb" ? r.src === 0 : r.src === 1);
@@ -1565,7 +1877,7 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
     const spend = inRange.filter(r => (r.k === "purchase" || r.k === "fee") && r.a < 0);
 
     const catMonth = Object.create(null), catCnt = Object.create(null), brandMonth = Object.create(null), brandCnt = Object.create(null);
-    const brandCat = Object.create(null), brandTotal = Object.create(null), brandRefund = Object.create(null), brandN = Object.create(null), brandRows = Object.create(null), catVals = Object.create(null);
+    const brandCat = Object.create(null), brandTotal = Object.create(null), brandRefund = Object.create(null), brandN = Object.create(null), brandRows = Object.create(null), catVals = Object.create(null), catRows = Object.create(null);
     const monthTotal = Object.create(null), monthCnt = Object.create(null), monthCat = Object.create(null);
     const wdSum = new Array(7).fill(0), wdCnt = new Array(7).fill(0);
     const hSum = new Array(24).fill(0), hCnt = new Array(24).fill(0);
@@ -1583,6 +1895,7 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
       brandN[r.b] = (brandN[r.b] || 0) + 1;
       push(brandRows, r.b, { t: r.t, iso: r.iso, amt, id: r.id });
       push(catVals, c, amt);
+      push(catRows, c, { t: r.t, amt });
       monthTotal[mm] = (monthTotal[mm] || 0) + amt;
       monthCnt[mm] = (monthCnt[mm] || 0) + 1;
       monthCat[mm] = monthCat[mm] || {}; monthCat[mm][c] = (monthCat[mm][c] || 0) + amt;
@@ -1599,6 +1912,20 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
 
     const total = Object.keys(brandTotal).reduce((s, b) => s + brandTotal[b], 0);
 
+    // половины периода — по ДАТЕ (середина), чтобы короткий период не давал
+    // пересекающихся половин и обе половины не содержали весь период
+    const midT = dt(from) + Math.floor((dt(to) - dt(from)) / 2);
+    const halvesOf = rows => {
+      let f = 0, s = 0, fc = 0, sc = 0;
+      rows.forEach(x => { if (x.t <= midT) { f += x.amt; fc += 1; } else { s += x.amt; sc += 1; } });
+      const af = fc ? f / fc : 0, as = sc ? s / sc : 0;
+      return {
+        first: r2(f), second: r2(s), delta: r2(s - f), pct: f > 0 ? r1((s - f) / f * 100) : null,
+        cnt_first: fc, cnt_second: sc, avg_first: r2(af), avg_second: r2(as),
+        check_pct: af > 0 ? r1((as - af) / af * 100) : null,
+      };
+    };
+
     const categories = {};
     SPEND_CATS.forEach(c => {
       const ci = CAT[c];
@@ -1612,6 +1939,7 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
         per_month: r2(s / perMonthDiv), per_year: r2(s / perMonthDiv * 12),
         share: total ? r1(s / total * 100) : 0,
         cv: cv(monthly),
+        halves: halvesOf(catRows[ci] || []),
         series: monthly,
         counts: months.map(mm => (catCnt[ci] || {})[mm] || 0),
         series_all: ALL_MONTHS.map(mm => r2((catMonth[ci] || {})[mm] || 0)),
@@ -1686,9 +2014,13 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
     };
 
     const WD = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+    // сколько раз каждый день недели встретился в периоде (для «в среднем за день»)
+    const wdDays = [0, 0, 0, 0, 0, 0, 0];
+    for (let ts = dt(from); ts <= dt(to); ts += DAY) wdDays[(new Date(ts).getUTCDay() + 6) % 7] += 1;
     const weekday = WD.map((name, i) => ({
-      wd: name, sum: r2(wdSum[i]), cnt: wdCnt[i],
-      avg: wdCnt[i] ? r2(wdSum[i] / wdCnt[i]) : 0,
+      wd: name, sum: r2(wdSum[i]), cnt: wdCnt[i], days: wdDays[i],
+      avg: wdCnt[i] ? r2(wdSum[i] / wdCnt[i]) : 0,        // средний чек в такой день
+      per_day: wdDays[i] ? r2(wdSum[i] / wdDays[i]) : 0,  // средний расход за такой день
     }));
     const hours = Array.from({ length: 24 }, (_, i) => ({ h: i, sum: r2(hSum[i]), cnt: hCnt[i] }));
 
@@ -1733,22 +2065,13 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
     const spikes = months.filter(mm => medMonth && (monthTotal[mm] || 0) > medMonth * 1.3)
       .map(mm => ({ month: mm, spend: r2(monthTotal[mm]), ratio: r2(monthTotal[mm] / medMonth) }));
 
-    const half = Math.floor(months.length / 2);
-    const firstM = new Set(months.slice(0, half)), secondM = new Set(months.slice(half));
     const brandTrend = [];
     Object.keys(brands).forEach(b => {
       const info = brands[b];
       if (info.cnt < 4) return;
-      let f = 0, s = 0;
-      months.forEach(mm => {
-        const v = (brandMonth[b] || {})[mm] || 0;
-        if (firstM.has(mm)) f += v; else if (secondM.has(mm)) s += v;
-      });
-      if (Math.max(f, s) < 2000) return;
-      brandTrend.push({
-        brand: b, cat: info.cat, first: r2(f), second: r2(s), delta: r2(s - f),
-        pct: f > 0 ? r1((s - f) / f * 100) : null,
-      });
+      const h = halvesOf(brandRows[b]);
+      if (Math.max(h.first, h.second) < 2000) return;
+      brandTrend.push({ brand: b, cat: info.cat, first: h.first, second: h.second, delta: h.delta, pct: h.pct });
     });
     brandTrend.sort((a, b) => b.delta - a.delta);
 
@@ -1771,19 +2094,23 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
     dups.sort((a, b) => (a.date < b.date ? 1 : -1));
 
     // доходы / инвестиции / переводы
+    // p2p и ext_bank бывают в обе стороны: входящие (a>0) — это пополнения, они идут
+    // в «Заработано», а переводы людям считаем только по исходящим, иначе итог уходит в минус
     const income = {}, invest = {}, p2p = {}, cash = {};
     inRange.forEach(r => {
       const mm = r.mm;
       if ((r.k === "in_in" || r.k === "salary" || r.k === "bonus" || r.k === "cashback" || r.k === "interest") && r.a > 0) income[mm] = (income[mm] || 0) + r.a;
+      else if (r.a > 0 && (r.k === "p2p" || r.k === "ext_bank")) income[mm] = (income[mm] || 0) + r.a;
       else if (r.k === "invest_out" || r.k === "invest_in") invest[mm] = (invest[mm] || 0) + -r.a;
-      else if (r.k === "p2p" || r.k === "ext_bank") p2p[mm] = (p2p[mm] || 0) + -r.a;
-      else if (r.k === "cash_out") cash[mm] = (cash[mm] || 0) + -r.a;
+      else if (r.k === "p2p" || r.k === "ext_bank") p2p[mm] = (p2p[mm] || 0) + (r.a < 0 ? -r.a : 0);
+      else if (r.k === "cash_out") cash[mm] = (cash[mm] || 0) + (r.a < 0 ? -r.a : 0);
     });
 
     const reports = {};
     const brandNames = Object.keys(brandTotal);
     months.forEach(mm => {
-      const cats = SPEND_CATS.map(c => [c, r2((monthCat[mm] || {})[c] || 0)]).sort((x, y) => y[1] - x[1]);
+      // monthCat заполняется по индексу категории (c = catOf(r)), а здесь нужен ключ-имя
+      const cats = SPEND_CATS.map(c => [c, r2((monthCat[mm] || {})[CAT[c]] || 0)]).sort((x, y) => y[1] - x[1]);
       const bs = brandNames.map(b => [b, r2((brandMonth[b] || {})[mm] || 0)]).sort((x, y) => y[1] - x[1]);
       reports[mm] = {
         spend: r2(monthTotal[mm] || 0), cnt: monthCnt[mm] || 0,
@@ -1801,13 +2128,18 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
     });
 
     const sumVals = o => r2(Object.keys(o).reduce((s, k) => s + o[k], 0));
+    // дней, в которые реально были расходы — для «средний расход за день» (не путать со средним чеком)
+    const activeDays = new Set(spend.map(r => r.iso)).size;
 
     return {
       label: from === to ? "один день" : from + "…" + to,
       from, to, months, days,
       totals: {
         spend: r2(total), cnt: spend.length,
-        avg: spend.length ? r2(total / spend.length) : 0,
+        avg: spend.length ? r2(total / spend.length) : 0,                    // средний чек = сумма / число покупок
+        per_day: r2(total / days),                                            // средний расход за календарный день
+        per_day_active: r2(total / (activeDays || 1)),                        // по дням, когда были расходы
+        active_days: activeDays,
         per_month: r2(total / perMonthDiv), per_year: r2(total / perMonthDiv * 12),
         income: sumVals(income), invest: sumVals(invest), p2p: sumVals(p2p), cash: sumVals(cash),
       },
@@ -1829,13 +2161,18 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
 
   function profileOf(b) {
     const tot = b.totals.spend;
-    const regTotal = b.recurring.reduce((s, r) => s + r.yearly, 0);
+    // доля регулярных считается за ТОТ ЖЕ период: сумма регулярных списаний / все расходы периода.
+    // Годовую оценку (yearly) в числитель брать нельзя — за 20 дней она завышала долю в разы.
+    const regPeriod = b.recurring.reduce((s, r) => s + (r.total || 0), 0);
+    const regYear = b.days ? regPeriod / (b.days / 30.4375) * 12 : 0;
+    const regShare = tot ? Math.min(100, regPeriod / tot * 100) : 0;
     const brandTotals = Object.keys(b.brands).map(k => b.brands[k].total).sort((x, y) => y - x);
     const hhi = tot ? brandTotals.reduce((s, v) => s + (v / tot) ** 2, 0) * 10000 : 0;
     return {
-      regular_share: tot ? r1(regTotal / tot * 100) : 0,
-      variable_share: tot ? r1(100 - regTotal / tot * 100) : 0,
-      regular_yearly: r2(regTotal),
+      regular_share: r1(regShare),
+      variable_share: r1(100 - regShare),
+      regular_period: r2(regPeriod),
+      regular_yearly: r2(regYear),
       hhi: Math.round(hhi),
       top10_share: tot ? r1(brandTotals.slice(0, 10).reduce((s, v) => s + v, 0) / tot * 100) : 0,
       stability_cv: (function () { const v = cv(b.series.total); return v === null || v === undefined ? null : r2(v); })(),
@@ -1936,7 +2273,7 @@ window.FIN={"meta":{"categories":["Продукты","Кофе и фастфуд
   }
 
   window.ENGINE = {
-    ROWS, ALL_MONTHS, CATS, CAT, SPEND_CATS, CONSUMPTION,
+    ROWS, ALL_MONTHS, CATS, CAT, SPEND_CATS, CONSUMPTION, YEARS,
     computeBlock, buildRecs, totalSaving, profileOf, median, cv, r1, r2,
   };
 })();
@@ -2060,10 +2397,69 @@ const state = {
 };
 
 let _block = null, _blockKey = "";
+
+// 7730719: трата, перенесённая из «Непонятных трат» в нерасходную категорию
+// (например «Переводы людям»), перестаёт быть расходом. Движок такие строки уже
+// не кладёт в расходные категории, но в общий итог и в графики они всё ещё попадали —
+// из-за этого кольцевая диаграмма не сходилась. Вычитаем перенесённое из итогов.
+function adjustMovedSpend(b) {
+  const spendSet = {};
+  (M.spend_cats || []).forEach(c => { spendSet[c] = 1; });
+  if (!M.spend_cats) return;
+  const byMonth = {}, byMonthCnt = {};
+  let total = 0, cnt = 0;
+
+  F.tx.forEach(t => {
+    const ov = overrides[t[4]];
+    if (!ov || spendSet[ov] || !(t[3] < 0)) return;
+    if (!b.brands[t[4]]) return; // считаем только то, что движок правда записал в расходы
+
+    if (t[0] < state.from || t[0] > state.to) return;
+    if (state.src !== "all" && t[8] !== state.src) return;
+    const amt = -t[3], mm = t[0].slice(0, 7);
+    total += amt; cnt += 1;
+    byMonth[mm] = (byMonth[mm] || 0) + amt;
+    byMonthCnt[mm] = (byMonthCnt[mm] || 0) + 1;
+
+  });
+  if (total <= 0) return;
+  const rd = v => Math.round(v * 100) / 100;
+  const days = Math.max(1, b.days || 1);
+  b.totals.spend = rd(b.totals.spend - total);
+  b.totals.cnt = Math.max(0, b.totals.cnt - cnt);
+  b.totals.avg = b.totals.cnt ? rd(b.totals.spend / b.totals.cnt) : 0;
+  b.totals.per_day = rd(b.totals.spend / days);
+  b.totals.per_month = rd(b.totals.spend / (days / 30.4375));
+  b.totals.per_year = rd(b.totals.per_month * 12);
+  b.series.total = b.months.map((mm, i) => rd((b.series.total[i] || 0) - (byMonth[mm] || 0)));
+  b.series.cnt = b.months.map((mm, i) => Math.max(0, (b.series.cnt[i] || 0) - 0));
+  b.months.forEach(mm => {
+    const rep = b.reports[mm];
+    if (!rep) return;
+    rep.spend = rd(rep.spend - (byMonth[mm] || 0));
+    rep.cnt = Math.max(0, rep.cnt - (byMonthCnt[mm] || 0));
+    rep.check = rep.cnt ? rd(rep.spend / rep.cnt) : 0;
+
+  });
+  b.months.forEach((mm, i) => {
+    const rep = b.reports[mm];
+    if (!rep) return;
+    const prev = i ? b.reports[b.months[i - 1]] : null;
+    rep.prev_spend = prev ? prev.spend : null;
+    rep.delta = prev ? rd(rep.spend - prev.spend) : null;
+  });
+  const tot = b.totals.spend;
+  Object.keys(b.categories).forEach(c => {
+    const cat = b.categories[c];
+    cat.share = tot ? Math.round((cat.total / tot * 100) * 10) / 10 : 0;
+  });
+}
+
 function B() {
   const key = state.from + "|" + state.to + "|" + state.src + "|" + JSON.stringify(overrides);
   if (!_block || _blockKey !== key) {
     _block = E.computeBlock(state.from, state.to, overrides, state.src);
+    try { adjustMovedSpend(_block); } catch (e) { console.error(e); }
     _blockKey = key;
   }
   return _block;
@@ -2120,15 +2516,33 @@ function presetRange(id) {
     case "month": return { from: ym + "-01", to: maxISO };
     case "prev": return { from: shift(ym + "-01", -1).slice(0, 8) + "01", to: shift(ym + "-01", -1) };
     case "3m": return { from: shift(ym + "-01", -2).slice(0, 8) + "01", to: maxISO };
-    case "year": return { from: "2026-01-01", to: maxISO };
+    case "year": return { from: maxISO.slice(0, 4) + "-01-01", to: maxISO };
     case "2025": return { from: "2025-01-01", to: "2025-12-31" };
     default: return { from: state.from, to: state.to };
   }
 }
 
+function rangeWarn(text) {
+  let el = document.getElementById("rangeWarn");
+  const bar = document.querySelector(".period-bar");
+  if (!el && bar) {
+    el = document.createElement("div");
+    el.id = "rangeWarn";
+    el.className = "t-small";
+    el.style.cssText = "color:#a8322a;margin-top:6px";
+    bar.appendChild(el);
+  }
+  if (el) { el.textContent = text || ""; el.hidden = !text; }
+}
+
 function setRange(from, to) {
   if (!from || !to) return;
-  if (from > to) { const t = from; from = to; to = t; }
+  if (from > to) {
+    // 7729845: раньше даты молча менялись местами, а движок получал отрицательный период
+    rangeWarn("Дата начала (" + from + ") позже даты окончания (" + to + "). Проставьте даты в правильном порядке.");
+    return;
+  }
+  rangeWarn("");
   const lo = M.period[0], hi = M.period[1];
   if (from < lo) from = lo;
   if (to > hi) to = hi;
@@ -2486,7 +2900,12 @@ async function handleImportFile(file) {
     try {
       const prevRaw = localStorage.getItem("fin.dataset.v1");
       const wasDemo = localStorage.getItem("fin.demo.v1") === "1";
-      if (prevRaw && !wasDemo) {
+      // 7734010: демо-набор не должен подмешиваться к настоящей выписке,
+      // даже если флаг fin.demo.v1 потерялся
+      const prevIsDemo = prevRaw ? (function () {
+        try { return IMPORT.isDemoDataset(JSON.parse(prevRaw)); } catch (e) { return false; }
+      })() : false;
+      if (prevRaw && !wasDemo && !prevIsDemo) {
         const prev = JSON.parse(prevRaw);
         const other = (prev.tx || []).filter(t => t[8] !== key);
         if (other.length) {
@@ -2510,7 +2929,11 @@ async function handleImportFile(file) {
     setTimeout(() => location.reload(), 600);
   } catch (e) {
     console.error(e);
-    say("не получилось разобрать файл: " + (e && e.message ? e.message : e));
+    let msg = e && e.message ? e.message : String(e);
+    if (Array.isArray(e && e.problems) && e.problems.length > 3) {
+      msg += " Первые три: " + e.problems.slice(0, 3).join("; ") + ". Остальные " + (e.problems.length - 3) + " — в консоли.";
+    }
+    say("не получилось разобрать файл: " + msg);
   }
 }
 
@@ -2631,9 +3054,11 @@ function importData(file) {
           const a = datasetPeriod(now), b = datasetPeriod(ds);
           if (a && b && a[0] <= b[1] && b[0] <= a[1]) {
             window.__pendingImport = data;
+            // 7730781: два честных варианта — заменить или объединить без дублей
             say2(`<b>Периоды пересекаются.</b> В приложении уже есть операции за ${fmtDate(a[0])} — ${fmtDate(a[1])}, в файле — ${fmtDate(b[0])} — ${fmtDate(b[1])}. ` +
-              `Если это те же операции, объединять нельзя — будет двойной счёт. ` +
-              `<button class="btn ghost" style="margin-left:6px" data-act="import-replace">Заменить данные файлом</button>`);
+              `Совпадающие операции посчитаем и не удвоим. ` +
+              `<button class="btn ghost" style="margin-left:6px" data-act="import-replace">Заменить данные файлом</button>` +
+              `<button class="btn ghost" style="margin-left:6px" data-act="import-merge">Объединить без дублей</button>`);
             return;
           }
         } catch (e) { }
@@ -2708,6 +3133,8 @@ function renderChrome() {
         ${[["active", "Активный"], ["month", "Этот месяц"], ["prev", "Прошлый"], ["3m", "3 месяца"],
            ["full", "Всё"]].map(([id, lbl]) =>
           `<button class="btn ${state.preset === id ? "active" : ""}" data-act="preset" data-p="${id}">${lbl}</button>`).join("")}
+        ${yearsList().slice().reverse().map(y =>
+          `<button class="btn ${state.preset === y ? "active" : ""}" data-act="preset" data-p="${y}">${y}</button>`).join("")}
         <select class="yearsel" data-act="preset-year" title="Показать конкретный год">
           <option value="">год…</option>
           ${yearsList().map(y => `<option value="${y}" ${state.preset === y ? "selected" : ""}>${y}</option>`).join("")}
@@ -3456,20 +3883,25 @@ function pageHabits() {
   const cats = M.consumption.map(c => ({ c, ...b.categories[c] })).filter(x => x.total > 0).sort((a, b2) => b2.total - a.total);
   const chk = b.series.check;
 
+  // рост категории: сравниваем средний чек половин периода, а не суммы
+  // (иначе «растёт» любая категория, где просто стало больше покупок)
   const growth = cats.map(x => {
-    const s = x.series;
-    const n = s.length;
-    const h = Math.max(1, Math.floor(n / 2));
-    const first = s.slice(0, h).reduce((a, v) => a + v, 0);
-    const second = s.slice(n - h).reduce((a, v) => a + v, 0);
-    return { c: x.c, first, second, delta: second - first, pct: first > 0 ? (second - first) / first * 100 : null, total: x.total };
-  }).filter(x => x.total > 5000).sort((a, b2) => (b2.pct || -999) - (a.pct || -999));
+    const h = x.halves || {};
+    const first = h.avg_first || 0, second = h.avg_second || 0;
+    const pct = h.check_pct;
+    return {
+      c: x.c, first, second, pct, total: x.total,
+      delta: second - first,
+      cnt_first: h.cnt_first || 0, cnt_second: h.cnt_second || 0,
+    };
+  }).filter(x => x.total > 5000 && x.cnt_first >= 2 && x.cnt_second >= 2)
+    .sort((a, b2) => (b2.pct === null ? -999 : b2.pct) - (a.pct === null ? -999 : a.pct));
 
   return `
   <div class="section" style="margin-top:0">
     <div class="grid g4">
       ${kpi("Покупок в месяц", nf.format(Math.round(b.totals.cnt / (b.months.length || 1))), `за ${b.months.length} мес.`)}      ${kpi("Средний чек", money(b.totals.avg), "среднее по всем операциям")}
-      ${kpi("Самый дорогой день недели", maxWd.wd, `${money(maxWd.avg)} в среднем за день`, "warn")}
+      ${kpi("Самый дорогой день недели", maxWd.wd, `${money(maxWd.per_day)} в среднем за день`, "warn")}
       ${kpi("Самый дорогой час", `${maxH.h}:00–${maxH.h}:59`, `${money(maxH.sum)} за период`)}
     </div>
   </div>
@@ -3569,8 +4001,8 @@ function pageHabits() {
         <div class="hint">2020 и 2026 — неполные годы</div></div>
       <table>
         <thead><tr><th>Год</th><th class="num">Расходы</th><th class="num">Покупок</th><th class="num">Средний чек</th><th class="num">Инвестиции</th><th class="num">Переводы</th></tr></thead>
-        <tbody>${Object.keys(F.years).map(y => {
-          const r = F.years[y];
+        <tbody>${Object.keys(E.YEARS || F.years || {}).map(y => {
+          const r = (E.YEARS || F.years)[y];
           return `<tr><td>${y}${y === "2020" || y === "2026" ? ' <span class="chip">неполный</span>' : ""}</td>
           <td class="num">${money(r.spend)}</td>
           <td class="num t-muted">${nf.format(r.cnt)}</td>
@@ -3885,10 +4317,17 @@ function pageReports() {
   if (!months.length) {
     return `${note("В выбранном периоде нет ни одного полного месяца — отчёт по месяцам строить не из чего. Выберите период пошире.", "grey", "ⓘ")}`;
   }
-  if (!state.reportMonth || !months.includes(state.reportMonth)) state.reportMonth = months[months.length - 1];
+  // 7731024: в списке только месяцы, где реально есть операции. Выписка за 2025 год
+  // не должна открывать пустой отчёт за декабрь, если данные кончились в марте
+  const ms = months.filter(m => b.reports[m] && b.reports[m].cnt > 0);
+  const list = ms.length ? ms : months;
+  if (!state.reportMonth || !list.includes(state.reportMonth)) state.reportMonth = list[list.length - 1];
   const idx = months.indexOf(state.reportMonth);
-  // сравнивать можно только с предыдущим месяцем; если его нет — сравнения не показываем
-  const cmp = idx > 0 ? months[idx - 1] : null;
+  // 7731024: «сравнить с» — только более ранние месяцы и только осознанный выбор.
+  // Раньше select затирался значением «предыдущий месяц» и выглядел сломанным
+  const cmpList = list.slice(0, list.indexOf(state.reportMonth));
+  if (state.reportCompare && !cmpList.includes(state.reportCompare)) state.reportCompare = null;
+  const cmp = state.reportCompare || (cmpList.length ? cmpList[cmpList.length - 1] : null);
   state.reportCompare = cmp;
   const mm = state.reportMonth;
   const r = b.reports[mm];
@@ -3901,8 +4340,8 @@ function pageReports() {
   const partial = mm === String(M.period[1]).slice(0, 7);
   const recsMonth = RECS().filter(r => !r.stopped && b.reports[mm].top_cats.some(tc => tc[0] === r.cat)).slice(0, 3);
 
-  const monthOptions = months.map(m => `<option value="${m}" ${m === mm ? "selected" : ""}>${monthLabel(m, true)}</option>`).join("");
-  const cmpOptions = months.map(m => `<option value="${m}" ${m === cmp ? "selected" : ""}>${monthLabel(m, true)}</option>`).join("");
+  const monthOptions = list.map(m => `<option value="${m}" ${m === mm ? "selected" : ""}>${monthLabel(m, true)}</option>`).join("");
+  const cmpOptions = cmpList.map(m => `<option value="${m}" ${m === cmp ? "selected" : ""}>${monthLabel(m, true)}</option>`).join("");
   const compareBlock = rc ? `
       <div class="filters">
         <span class="t-small t-muted">Сравнить с</span>
@@ -3971,7 +4410,7 @@ function pageReports() {
       <div class="section-head"><h2>Все месяцы</h2><div class="hint">клик по строке открывает отчёт</div></div>
       <table>
         <thead><tr><th>Месяц</th><th class="num">Расходы</th><th class="num">Покупок</th><th class="num">Средний чек</th><th class="num">К прошлому</th></tr></thead>
-        <tbody>${months.slice().reverse().map(m => {
+        <tbody>${list.slice().reverse().map(m => {
           const rr = b.reports[m];
           return `<tr class="link ${m === mm ? "active-row" : ""}" data-act="report-pick" data-m="${m}">
             <td>${monthLabel(m, true)}</td><td class="num">${money(rr.spend)}</td>
@@ -3995,7 +4434,7 @@ function pageProfile() {
     ${kpi("Регулярные расходы", p.regular_share + "%", `≈ ${money(p.regular_yearly)} в год (оценка)`)}
     ${kpi("Переменные расходы", p.variable_share + "%", "покупки без чёткой периодичности")}
     ${kpi("Стабильность", p.stability_cv === null ? "—" : (p.stability_cv < 0.25 ? "высокая" : p.stability_cv < 0.5 ? "средняя" : "низкая"),
-      `коэффициент вариации ${p.stability_cv ?? "—"}`)}
+      `коэффициент вариации ${p.stability_cv == null ? "—" : p.stability_cv}`)}
     ${kpi("Концентрация", p.top10_share + "%", "доля топ-10 компаний", "warn")}
   </div>
 
@@ -4060,7 +4499,8 @@ function pageTx() {
   const f = state.txFilter;
   const monthsSet = new Set(b.months);
   const catName = t => overrides[t[4]] || M.categories[t[5]];
-  let rows = F.tx.filter(t => monthsSet.has(t[0].slice(0, 7)));
+  // 7730953: фильтр ровно по выбранным датам, а не по всему месяцу
+  let rows = F.tx.filter(t => t[0] >= state.from && t[0] <= state.to);
   if (state.src !== "all") rows = rows.filter(t => (state.src === "tb" ? (t[8] || 0) === 0 : (t[8] || 0) === 1));
 
   if (f.kind === "spend") rows = rows.filter(t => t[3] < 0 && (catName(t) === "Комиссии банка" || M.consumption.includes(catName(t))));
@@ -4164,11 +4604,19 @@ function closeModal(fromHistory) {
   }
 }
 
+// 7728151 / 7728216 / 7731003: карточка открывает операции за выбранный период
+// и только того банка, который сейчас выбран сверху
+function inPeriod(t) { return t[0] >= state.from && t[0] <= state.to; }
+function inSource(t) {
+  if (state.src === "all") return true;
+  return (state.src === "tb" ? (t[8] || 0) === 0 : (t[8] || 0) === 1);
+}
 function idsForCat(cat) {
-  return F.tx.map((t, i) => i).filter(i => M.categories[F.tx[i][5]] === cat && F.tx[i][3] < 0);
+  return F.tx.map((t, i) => i).filter(i => inPeriod(F.tx[i]) && inSource(F.tx[i]) &&
+    (overrides[F.tx[i][4]] || M.categories[F.tx[i][5]]) === cat && F.tx[i][3] < 0);
 }
 function idsForBrand(brand) {
-  return F.tx.map((t, i) => i).filter(i => F.tx[i][4] === brand);
+  return F.tx.map((t, i) => i).filter(i => inPeriod(F.tx[i]) && inSource(F.tx[i]) && F.tx[i][4] === brand);
 }
 
 function median(vals) {
@@ -4303,63 +4751,90 @@ if (!SPLIT || !Array.isArray(SPLIT.people)) {
 }
 const saveSplit = () => LSK.set("fin.split.v1", SPLIT);
 
+// 7728277: предел суммы — длиннее 10 000 000 в поле не введёшь, вёрстка не поедет
+const SPLIT_MAX = 9999999.99;
+// деньги в разделе считаем в копейках и не даём отрицательных/нечисловых сумм
+function splitMoney(v) {
+  const x = num(v);
+  if (!isFinite(x)) return 0;
+  return Math.min(SPLIT_MAX, Math.max(0, Math.round(x * 100) / 100));
+}
+// старые сохранённые данные могли содержать отрицательные суммы — приводим их к норме
+SPLIT.total = splitMoney(SPLIT.total);
+SPLIT.people.forEach(p => { p.paid = splitMoney(p.paid); });
+
 let SAV = LSK.get("fin.savings.v1", null);
 if (!SAV || !Array.isArray(SAV.items)) SAV = { ability: 0, items: [] };
 const saveSav = () => LSK.set("fin.savings.v1", SAV);
 
 function splitData() {
   const ps = SPLIT.people;
-  const paidSum = ps.reduce((s, p) => s + num(p.paid), 0);
-  const bill = num(SPLIT.total) > 0 ? num(SPLIT.total) : paidSum;
+  // 7728116: считаем в копейках — иначе на 6 002 ₽ на пятерых суммы переводов
+  // расходились с итогами участников из-за округления рублей
+  const paidC = ps.map(p => Math.round(splitMoney(p.paid) * 100));
+  const paidSumC = paidC.reduce((s, v) => s + v, 0);
+  const totalC = Math.round(splitMoney(SPLIT.total) * 100);
+  const billC = totalC > 0 ? totalC : paidSumC;
   const n = ps.length || 1;
   // делим до копейки: остаток раздаём по одной копейке первым участникам
-  const centsTotal = Math.round(bill * 100);
-  const baseCents = Math.floor(centsTotal / n);
-  const extraCents = centsTotal - baseCents * n;
-  const shareOf = idx => (baseCents + (idx < extraCents ? 1 : 0)) / 100;
-  const share = bill / n;
+  const baseCents = Math.floor(billC / n);
+  const extraCents = billC - baseCents * n;
+  const shareCentsOf = idx => baseCents + (idx < extraCents ? 1 : 0);
   const rows = ps.map((p, idx) => {
-    const sh = shareOf(idx);
-    return { name: p.name || "без имени", paid: num(p.paid), share: sh, bal: num(p.paid) - sh };
+    const shareC = shareCentsOf(idx);
+    return { name: p.name || "без имени", paidC: paidC[idx], shareC, balC: paidC[idx] - shareC };
   });
-  const debt = rows.filter(r => r.bal < -0.5).map(r => ({ name: r.name, rem: -r.bal })).sort((a, b) => b.rem - a.rem);
-  const cred = rows.filter(r => r.bal > 0.5).map(r => ({ name: r.name, rem: r.bal })).sort((a, b) => b.rem - a.rem);
+  // 7728214/7728105: в расчёт идут только ненулевые копейки. Переплата — это
+  // отдельный возврат, а не «совпадение сумм»: раньше ±0.5 ₽ глушило её в «в расчёте»
+  const debt = rows.filter(r => r.balC < 0).map(r => ({ name: r.name, rem: -r.balC })).sort((a, b) => b.rem - a.rem);
+  const cred = rows.filter(r => r.balC > 0).map(r => ({ name: r.name, rem: r.balC })).sort((a, b) => b.rem - a.rem);
   const moves = [];
   let i = 0, j = 0, guard = 0;
-  while (i < debt.length && j < cred.length && guard++ < 200) {
-    const amt = Math.min(debt[i].rem, cred[j].rem);
-    if (amt > 0.5) moves.push({ from: debt[i].name, to: cred[j].name, amt });
-    debt[i].rem -= amt; cred[j].rem -= amt;
-    if (debt[i].rem < 0.5) i++;
-    if (cred[j].rem < 0.5) j++;
+  while (i < debt.length && j < cred.length && guard++ < 400) {
+    const cents = Math.min(debt[i].rem, cred[j].rem);
+    moves.push({ from: debt[i].name, to: cred[j].name, cents });
+    debt[i].rem -= cents; cred[j].rem -= cents;
+    if (!debt[i].rem) i++;
+    if (!cred[j].rem) j++;
   }
-  const toPot = debt.filter(d => d.rem > 0.01).map(d => ({ name: d.name, rem: d.rem }));
-  const over = paidSum - bill;
-  return { bill, paidSum, share, rows, moves, n, unpaid: bill - paidSum, over: over > 0.01 ? over : 0, toPot };
+  const toPot = debt.filter(d => d.rem > 0).map(d => ({ name: d.name, cents: d.rem }));
+  const refunds = cred.filter(c => c.rem > 0).map(c => ({ name: c.name, cents: c.rem }));
+  const overC = Math.max(0, paidSumC - billC);
+  const unpaidC = Math.max(0, billC - paidSumC);
+  // 7728105: жадный проход по убыванию закрывает каждого участника одним переводом,
+  // поэтому переводов не больше, чем n-1 (вместе с возвратом переплаты — n)
+  return { billC, paidSumC, n, rows, moves, toPot, refunds, overC, unpaidC, baseCents, extraCents,
+    movesSumC: moves.reduce((s, m) => s + m.cents, 0) };
 }
 
 function splitOutHtml() {
   const d = splitData();
+  const shareTxt = d.extraCents
+    ? `${money(d.baseCents / 100, true)} × ${d.n - d.extraCents} + ${money((d.baseCents + 1) / 100, true)} × ${d.extraCents}`
+    : money(d.baseCents / 100, true);
   return `
-    <div class="kv"><span class="k">Доля каждого</span><span class="v">${money(d.share, true)}</span></div>
+    <div class="kv"><span class="k">Доля каждого</span><span class="v">${shareTxt}</span></div>
     <table style="margin-top:12px">
       <thead><tr><th>Участник</th><th class="num">Заплатил</th><th class="num">Доля</th><th class="num">Итог</th></tr></thead>
       <tbody>${d.rows.map(r => `<tr>
         <td>${esc(r.name)}</td>
-        <td class="num">${money(r.paid)}</td>
-        <td class="num t-muted">${money(r.share, true)}</td>
-        <td class="num" style="color:${r.bal < -0.5 ? "#a8322a" : r.bal > 0.5 ? "#1c6b58" : "var(--muted)"}">
-          ${Math.abs(r.bal) <= 0.5 ? "в расчёте" : r.bal < 0 ? `доплатить ${money(-r.bal)}` : `получить ${money(r.bal)}`}</td>
+        <td class="num">${money(r.paidC / 100)}</td>
+        <td class="num t-muted">${money(r.shareC / 100, true)}</td>
+        <td class="num" style="color:${r.balC < 0 ? "#a8322a" : r.balC > 0 ? "#1c6b58" : "var(--muted)"}">
+          ${r.balC === 0 ? "в расчёте" : r.balC < 0 ? `доплатить ${money(-r.balC / 100, true)}` : `вернуть ${money(r.balC / 100, true)}`}</td>
       </tr>`).join("")}</tbody>
     </table>
-    ${d.unpaid > 0.5 ? `<div class="t-small" style="color:#a8322a;margin-top:10px">Из общей суммы оплачено не всё: не хватает ${money(d.unpaid)} — эти деньги ещё нужно внести.</div>` : ""}
-    ${d.moves.length || d.toPot.length ? `<div class="section-head" style="margin-top:18px"><h3 style="font-size:14.5px;margin:0">Кто кому переводит</h3>
+    ${d.unpaidC > 0 ? `<div class="t-small" style="color:#a8322a;margin-top:10px">Из общей суммы оплачено не всё: не хватает ${money(d.unpaidC / 100, true)} — эти деньги ещё нужно внести.</div>` : ""}
+    ${d.moves.length || d.toPot.length || d.refunds.length ? `<div class="section-head" style="margin-top:18px"><h3 style="font-size:14.5px;margin:0">Кто кому переводит</h3>
       <div class="hint">минимум переводов, без лишних кругов</div></div>
       <div class="grid" style="gap:8px;margin-top:10px">${d.moves.map(m => `<div class="kv">
-        <span class="k">${esc(m.from)} → ${esc(m.to)}</span><span class="v">${money(m.amt, true)}</span></div>`).join("")}
+        <span class="k">${esc(m.from)} → ${esc(m.to)}</span><span class="v">${money(m.cents / 100, true)}</span></div>`).join("")}
       ${d.toPot.map(x => `<div class="kv"><span class="k">${esc(x.name)} → на неоплаченную часть счёта</span>
-        <span class="v">${money(x.rem, true)}</span></div>`).join("")}</div>` : ""}
-    ${d.paidSum <= 0.5 && !(num(SPLIT.total) > 0) ? `<div class="t-small t-muted" style="margin-top:12px">Введите суммы — покажу, кому сколько доплатить или вернуть.</div>` : ""}`;
+        <span class="v">${money(x.cents / 100, true)}</span></div>`).join("")}
+      ${d.refunds.map(x => `<div class="kv"><span class="k">${esc(x.name)} — вернуть переплату</span>
+        <span class="v">${money(x.cents / 100, true)}</span></div>`).join("")}</div>` : ""}
+    ${d.moves.length ? `<div class="t-small t-muted" style="margin-top:10px">Сумма переводов ${money(d.movesSumC / 100, true)} — ровно столько участники доплачивают друг другу.</div>` : ""}
+    ${d.paidSumC <= 0 && !(num(SPLIT.total) > 0) ? `<div class="t-small t-muted" style="margin-top:12px">Введите суммы — покажу, кому сколько доплатить или вернуть.</div>` : ""}`;
 }
 
 function pageSplit() {
@@ -4372,31 +4847,32 @@ function pageSplit() {
 
   <div class="section">
     <div class="grid g4">
-      ${kpi("Всего к разделу", money(d.bill), num(SPLIT.total) > 0 ? "общая сумма из поля" : "по сумме платежей")}
-      ${kpi("Участников", d.n, `${money(d.share)} на человека`)}
-      ${kpi("Внесли", money(d.paidSum), d.unpaid > 0.5 ? `не хватает ${money(d.unpaid)}` : (d.over ? `больше счёта на ${money(d.over)}` : "сходится с общей суммой"))}
-      ${kpi("Переводов", d.moves.length, "чтобы всё закрылось")}
+      ${kpi("Всего к разделу", money(d.billC / 100), num(SPLIT.total) > 0 ? "общая сумма из поля" : "по сумме платежей")}
+      ${kpi("Участников", d.n, d.extraCents ? `${money(d.baseCents / 100, true)}–${money((d.baseCents + 1) / 100, true)} на человека` : `${money(d.baseCents / 100, true)} на человека`)}
+      ${kpi("Внесли", money(d.paidSumC / 100), d.unpaidC > 0 ? `не хватает ${money(d.unpaidC / 100, true)}` : (d.overC > 0 ? `больше счёта на ${money(d.overC / 100, true)}` : "сходится с общей суммой"))}
+      ${kpi("Переводов", d.moves.length, d.refunds.length ? `и ${d.refunds.length} возврат${d.refunds.length === 1 ? "" : "а"} переплаты` : "чтобы всё закрылось")}
     </div>
   </div>
 
   <div class="card">
     <div class="section-head"><h2>Кто сколько потратил</h2>
-      <div class="hint">можно оставить общую сумму пустой — тогда она сложится из платежей</div></div>
+      <div class="hint">можно оставить общую сумму пустой — тогда она сложится из платежей. Не больше ${money(SPLIT_MAX)}.</div></div>
     <div class="filters">
       <label class="t-small t-muted" for="splitTotal">Общая сумма</label>
-      <input type="number" min="0" step="100" id="splitTotal" value="${SPLIT.total ? SPLIT.total : ""}" placeholder="0" class="inp-num" style="width:170px">
+      <input type="number" min="0" max="${SPLIT_MAX}" step="100" maxlength="10" inputmode="decimal" id="splitTotal" value="${SPLIT.total ? SPLIT.total : ""}" placeholder="0" class="inp-num" style="width:170px;max-width:100%">
     </div>
     <table class="calc-table" style="margin-top:14px">
       <thead><tr><th>Участник</th><th>Сколько заплатил</th><th class="num">Доля</th><th></th></tr></thead>
       <tbody>${SPLIT.people.map((p, i) => `<tr>
         <td><input type="text" value="${esc(p.name)}" data-split="name" data-id="${p.id}" placeholder="Имя"></td>
-        <td><input type="number" min="0" step="50" value="${p.paid ? p.paid : ""}" data-split="paid" data-id="${p.id}" placeholder="0" class="inp-num"></td>
+        <td><input type="number" min="0" max="${SPLIT_MAX}" step="50" maxlength="10" inputmode="decimal" value="${p.paid ? p.paid : ""}" data-split="paid" data-id="${p.id}" placeholder="0" class="inp-num" style="max-width:100%"></td>
         <td class="num t-muted">${money((d.rows[i] || {}).share, true)}</td>
         <td class="num"><button class="btn sm" data-act="split-del" data-id="${p.id}" title="Убрать">×</button></td>
       </tr>`).join("")}</tbody>
     </table>
     <div class="filters" style="margin-top:14px">
       <button class="btn sm" data-act="split-add">+ Добавить участника</button>
+      <button class="btn sm ghost" data-act="split-reset" title="Очистить суммы и вернуть трёх участников">Сбросить</button>
     </div>
   </div>
 
@@ -4405,19 +4881,26 @@ function pageSplit() {
 
 function bindSplit() {
   document.querySelectorAll("[data-split]").forEach(el => {
+    // 7728277: длинное число не должно ломать вёрстку — режем ввод по длине
+    el.addEventListener("input", () => { if (el.value.length > 10) el.value = el.value.slice(0, 10); });
     el.addEventListener("change", () => {
       const p = SPLIT.people.find(x => x.id === el.getAttribute("data-id"));
       if (!p) return;
       const f = el.getAttribute("data-split");
       if (f === "name") p.name = el.value;
-      else if (f === "paid") p.paid = num(el.value);
+      else if (f === "paid") p.paid = splitMoney(el.value);
       saveSplit(); render(true);
     });
   });
   const tot = document.getElementById("splitTotal");
-  if (tot) tot.addEventListener("change", () => {
-    SPLIT.total = num(tot.value); saveSplit(); render(true);
-  });
+  if (tot) {
+    tot.addEventListener("input", () => { if (tot.value.length > 10) tot.value = tot.value.slice(0, 10); });
+    tot.addEventListener("change", () => {
+      SPLIT.total = splitMoney(tot.value);
+      if (num(tot.value) !== SPLIT.total) tot.value = SPLIT.total ? SPLIT.total : "";
+      saveSplit(); render(true);
+    });
+  }
 }
 
 function savData() {
@@ -4773,6 +5256,45 @@ function maybeConsent() {
   document.body.appendChild(bar);
 }
 
+// 7727926: на узком экране шапка с фильтром периода вылезала за правый край
+// (у .main стоит width:100% и внутренние отступы), а hidden-прокрутка делала так,
+// что iOS показывал страницу сдвинутой влево и обрезал заголовки и суммы.
+// Держим все элементы шапки внутри ширины окна.
+function fitShell() {
+  try {
+    const narrow = window.innerWidth <= 760;
+    const main = document.querySelector(".main");
+    if (main) { main.style.boxSizing = "border-box"; main.style.maxWidth = "100%"; }
+    const top = document.querySelector(".top");
+    if (top) { top.style.flexWrap = "wrap"; }
+    const right = document.querySelector(".top-right");
+    const pill = document.getElementById("periodPill");
+    [right, pill].forEach(el => {
+      if (!el) return;
+      el.style.minWidth = "0";
+      el.style.maxWidth = "100%";
+      el.style.width = narrow ? "100%" : "";
+    });
+    const db = document.querySelector(".datebar");
+    if (db) {
+      db.style.boxSizing = "border-box";
+      db.style.minWidth = "0";
+      db.style.maxWidth = "100%";
+      db.style.justifyContent = narrow ? "flex-start" : "";
+    }
+    document.querySelectorAll(".datebar > *").forEach(el => {
+      el.style.minWidth = "0";
+      el.style.maxWidth = "100%";
+    });
+    const rl = document.querySelector(".datebar .rangelbl");
+    if (rl) rl.style.whiteSpace = "normal";
+  } catch (e) { }
+}
+window.addEventListener("resize", () => {
+  clearTimeout(fitShell._t);
+  fitShell._t = setTimeout(fitShell, 120);
+});
+
 function render(keepScroll) {
   if (!HAS_DATA && state.page !== "import" && state.page !== "help") state.page = "import";
   try { renderChrome(); } catch (e) { window.__err2 = (e && (e.stack || e.message)) || String(e); console.error(e); }
@@ -4799,6 +5321,10 @@ function render(keepScroll) {
   if (state.page === "import") bindImport();
   if (state.page === "split") bindSplit();
   if (state.page === "savings") bindSavings();
+  fitShell();
+  // 7728009: страница отрисована — снимаем защитный таймаут загрузки
+  window.__boot = window.__boot || {};
+  window.__boot.done = true;
 }
 
 function onAction(e) {
@@ -4838,6 +5364,22 @@ function onAction(e) {
   else if (act === "import-replace") {
     if (window.__pendingImport) { applyDataset(window.__pendingImport); window.__pendingImport = null; }
   }
+  else if (act === "import-merge") {
+    // 7730781: объединяем без дублей, старые данные не теряются
+    const data = window.__pendingImport;
+    if (!data) return;
+    try {
+      const nowRaw = localStorage.getItem("fin.dataset.v1");
+      const next = data["fin.dataset.v1"];
+      if (nowRaw && next) {
+        const prev = JSON.parse(nowRaw);
+        const nxt = typeof next === "string" ? JSON.parse(next) : next;
+        data["fin.dataset.v1"] = IMPORT.mergeFin(prev, nxt, "merge");
+      }
+    } catch (e) { console.error(e); }
+    applyDataset(data);
+    window.__pendingImport = null;
+  }
   else if (act === "try-demo") {
     if (!window.__DEMO) return;
     try {
@@ -4857,6 +5399,10 @@ function onAction(e) {
     }
   }
   else if (act === "split-add") { SPLIT.people.push({ id: nid(), name: "", paid: 0 }); saveSplit(); render(); }
+    else if (act === "split-reset") {
+      SPLIT.total = 0; SPLIT.people = [{ id: nid(), name: "Я", paid: 0 }, { id: nid(), name: "Гость 1", paid: 0 }, { id: nid(), name: "Гость 2", paid: 0 }];
+      saveSplit(); render();
+    }
   else if (act === "split-del") { SPLIT.people = SPLIT.people.filter(p => p.id !== el.getAttribute("data-id")); saveSplit(); render(); }
   else if (act === "sav-add") { SAV.items.push({ id: nid(), name: "", price: 0, saved: 0, date: null }); saveSav(); render(); }
   else if (act === "sav-del") { SAV.items = SAV.items.filter(i => i.id !== el.getAttribute("data-id")); saveSav(); render(); }
@@ -4963,7 +5509,19 @@ document.addEventListener("change", e => {
 });
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
 
-render();
+// 7728009: даже если что-то сломалось при запуске (битые сохранённые данные,
+// нехватка памяти на телефоне), показываем сообщение вместо бесконечной «Загрузки»
+try {
+  render();
+} catch (e) {
+  console.error(e);
+  window.__err = (e && (e.stack || e.message)) || String(e);
+  try {
+    document.getElementById("view").innerHTML = '<div class="card"><div class="section-head"><h2>Приложение не запустилось</h2></div>' +
+      '<div class="t-small t-muted">Данные на телефоне не пострадали. Попробуйте обновить страницу, а если не поможет — загрузите выписку заново.</div></div>';
+    window.__boot = { done: true };
+  } catch (e2) { }
+}
 })();
 
 </script>
@@ -5331,6 +5889,21 @@ render();
   });
 })();
 
+</script>
+<script>
+/* 7728009: страховка от бесконечной загрузки на Android. Если через 8 секунд
+   приложение не отрисовало ни одной страницы — показываем фолбэк с кнопкой. */
+(function () {
+  setTimeout(function () {
+    if (window.__boot && window.__boot.done) return;
+    var v = document.getElementById("view");
+    if (!v || v.children.length) return;
+    v.innerHTML = '<div class="card"><div class="section-head"><h2>Приложение не запустилось</h2></div>' +
+      '<div class="t-small t-muted">Похоже, браузеру не хватило памяти или запуск заблокирован. ' +
+      'Данные остаются только на этом устройстве.</div>' +
+      '<div style="margin-top:12px"><button class="btn" onclick="location.reload()">Попробовать снова</button></div></div>';
+  }, 8000);
+})();
 </script>
 </body>
 </html>

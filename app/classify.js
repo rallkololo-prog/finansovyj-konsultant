@@ -5,6 +5,12 @@
 
   const WORD = "0-9a-zа-яё_";
 
+  // старые WebView (Android 6-7) не знают lookbehind — тогда границы слова
+  // эмулируем через (?:^|[^…]), чтобы приложение не падало при запуске
+  const HAS_LOOKBEHIND = (function () {
+    try { new RegExp("(?<=x)y"); return true; } catch (e) { return false; }
+  })();
+
   // Python-совместимый \b: в JS \b не понимает кириллицу, поэтому заменяем
   // на границы по классу символов (начало слова → lookbehind, конец → lookahead).
   function reFrom(py) {
@@ -13,7 +19,9 @@
       if (py[i] === "\\" && py[i + 1] === "b") {
         const before = out.replace(/\s+$/, "");
         const atStart = before === "" || /[|(^[]$/.test(before);
-        out += atStart ? `(?<![${WORD}])` : `(?![${WORD}])`;
+        out += atStart
+          ? (HAS_LOOKBEHIND ? `(?<![${WORD}])` : `(?:^|[^${WORD}])`)
+          : `(?![${WORD}])`;
         i += 2;
         continue;
       }
