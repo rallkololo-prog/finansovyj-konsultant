@@ -24,6 +24,7 @@ function canSell() {
 const HAS_DATA = !!(F.tx && F.tx.length);
 const nf = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const nf2fix = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 const MONTHS_RU = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 const MONTHS_FULL = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
@@ -40,9 +41,11 @@ function catColor(c) {
 }
 
 function money(v, dec) {
-  const n = Math.abs(v);
-  const s = dec ? nf2.format(n) : nf.format(Math.round(n));
-  return (v < 0 ? "−" : "") + s + " ₽";
+  const raw = Number(v);
+  const num = Number.isFinite(raw) ? raw : 0;
+  const n = Math.abs(num);
+  const s = dec ? nf2fix.format(n) : nf.format(Math.round(n));
+  return (num < 0 ? "−" : "") + s + " ₽";
 }
 function short(v) {
   const n = Math.abs(v);
@@ -66,7 +69,7 @@ function fmtDate(iso) {
   return iso.slice(8, 10) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4);
 }
 function esc(s) {
-  return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function weekdayName(d) {
   return ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"][d];
@@ -478,7 +481,7 @@ function pageImport() {
       там будет пусто — сохраните файл здесь и загрузите его там. Файл содержит ваши операции, держите его в тайне.
     </div>
     <div class="filters">
-      <button class="btn" data-act="export-data">Сохранить данные в файл</button>
+      <button class="btn" data-act="export-data" ${HAS_DATA ? "" : "disabled"}>Сохранить данные в файл</button>
       <button class="btn ghost" data-act="import-data">Загрузить файл данных</button>
     </div>
     <div class="t-small t-muted" id="jsonStatus" style="margin-top:10px;min-height:18px"></div>
@@ -537,7 +540,8 @@ async function handleImportFile(file) {
     let sources = [{ id: res.bank === "sber" ? "sber" : "tb", name: res.bank === "sber" ? "Сбер" : "Т-Банк", card: "" }];
     try {
       const prevRaw = localStorage.getItem("fin.dataset.v1");
-      if (prevRaw) {
+      const wasDemo = localStorage.getItem("fin.demo.v1") === "1";
+      if (prevRaw && !wasDemo) {
         const prev = JSON.parse(prevRaw);
         const other = (prev.tx || []).filter(t => t[8] !== key);
         if (other.length) {
@@ -550,6 +554,7 @@ async function handleImportFile(file) {
     const raw = JSON.stringify(fin);
     try {
       localStorage.setItem("fin.dataset.v1", raw);
+      localStorage.removeItem("fin.demo.v1");
     } catch (e) {
       say("файл разобран, но не помещается в хранилище браузера (" + Math.round(raw.length / 1024) + " КБ). Показываю без сохранения.");
       window.FIN = fin;
@@ -588,28 +593,108 @@ function exportData() {
 
 function say2(t) {
   const el = document.getElementById("jsonStatus");
-  if (el) el.textContent = t;
+  if (!el) return;
+  // в сообщениях бывает разметка (жирный текст и кнопка «Заменить данные») — она наша, не из файла
+  if (/<b>|<button|<br>/.test(String(t))) el.innerHTML = t;
+  else el.textContent = t;
+}
+
+function datasetPeriod(d) {
+  const p = d && d.meta && d.meta.period;
+  if (Array.isArray(p) && p.length === 2) return p.slice();
+  const tx = (d && d.tx) || [];
+  if (!tx.length) return null;
+  const dates = tx.map(t => String(t && t[0])).filter(x => /^\d{4}-\d{2}-\d{2}$/.test(x)).sort();
+  return dates.length ? [dates[0], dates[dates.length - 1]] : null;
+}
+
+function validateDataset(d) {
+  const bad = [];
+  if (!d || typeof d !== "object") return ["файл не похож на данные приложения"];
+  const meta = d.meta;
+  if (!meta || typeof meta !== "object") return ["в файле нет блока meta"];
+  if (!Array.isArray(meta.categories) || !meta.categories.length) bad.push("нет списка категорий");
+  const tx = d.tx;
+  if (!Array.isArray(tx)) return bad.concat("нет списка операций");
+  const cats = Array.isArray(meta.categories) ? meta.categories : [];
+  let badRows = 0, badDates = 0, badAmounts = 0;
+  tx.forEach(t => {
+    if (!Array.isArray(t) || t.length < 8) { badRows++; return; }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(t[0]))) badDates++;
+    if (typeof t[3] !== "number" || !isFinite(t[3])) badAmounts++;
+    if (cats.length && (typeof t[5] !== "number" || t[5] < 0 || t[5] >= cats.length)) bad.push("операция с неизвестной категорией");
+  });
+  if (badRows) bad.push(`${badRows} операций записаны в неверном формате`);
+  if (badDates) bad.push(`${badDates} операций с неверной датой`);
+  if (badAmounts) bad.push(`${badAmounts} операций с нечисловой суммой`);
+  return Array.from(new Set(bad));
+}
+
+function applyDataset(payload) {
+  const snapshot = {};
+  DATA_KEYS.forEach(k => { snapshot[k] = localStorage.getItem(k); });
+  try {
+    Object.keys(payload).forEach(k => {
+      if (DATA_KEYS.indexOf(k) < 0) return;
+      const v = payload[k];
+      localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v));
+    });
+    // проверяем, что записалось и читается
+    const check = localStorage.getItem("fin.dataset.v1");
+    if (check) {
+      const back = JSON.parse(check);
+      const again = validateDataset(back);
+      if (again.length) throw new Error("после записи данные не прошли проверку: " + again[0]);
+    }
+    say2("загружено, обновляю страницу…");
+    setTimeout(() => location.reload(), 700);
+  } catch (e) {
+    DATA_KEYS.forEach(k => {
+      if (snapshot[k] == null) localStorage.removeItem(k);
+      else localStorage.setItem(k, snapshot[k]);
+    });
+    say2("загрузка отменена, ваши данные не тронуты: " + (e && e.message ? e.message : e));
+  }
 }
 
 function importData(file) {
   const fr = new FileReader();
+  fr.onerror = () => say2("не удалось прочитать файл");
   fr.onload = () => {
+    let parsed;
     try {
-      const obj = JSON.parse(String(fr.result));
-      const data = (obj && obj.data) || obj;
-      let n = 0;
-      DATA_KEYS.forEach(k => {
-        if (!data || !(k in data)) return;
-        const v = data[k];
-        localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v));
-        n++;
-      });
-      if (!n) { say2("в файле нет данных этого приложения"); return; }
-      say2("загружено, обновляю страницу…");
-      setTimeout(() => location.reload(), 700);
+      parsed = JSON.parse(String(fr.result));
     } catch (e) {
-      say2("не удалось прочитать файл: " + (e && e.message ? e.message : e));
+      say2("это не файл данных приложения: внутри не JSON. Выберите файл, сохранённый кнопкой «Сохранить данные в файл».");
+      return;
     }
+    const data = (parsed && parsed.data) || parsed;
+    if (!data || typeof data !== "object") { say2("в файле нет данных приложения"); return; }
+
+    const incoming = data["fin.dataset.v1"];
+    if (incoming) {
+      const ds = typeof incoming === "string" ? JSON.parse(incoming) : incoming;
+      const problems = validateDataset(ds);
+      if (problems.length) {
+        say2("файл не загружен — в нём ошибки: " + problems.slice(0, 3).join("; ") + ". Ваши текущие данные не тронуты.");
+        return;
+      }
+      const nowRaw = localStorage.getItem("fin.dataset.v1");
+      if (nowRaw) {
+        try {
+          const now = JSON.parse(nowRaw);
+          const a = datasetPeriod(now), b = datasetPeriod(ds);
+          if (a && b && a[0] <= b[1] && b[0] <= a[1]) {
+            window.__pendingImport = data;
+            say2(`<b>Периоды пересекаются.</b> В приложении уже есть операции за ${fmtDate(a[0])} — ${fmtDate(a[1])}, в файле — ${fmtDate(b[0])} — ${fmtDate(b[1])}. ` +
+              `Если это те же операции, объединять нельзя — будет двойной счёт. ` +
+              `<button class="btn ghost" style="margin-left:6px" data-act="import-replace">Заменить данные файлом</button>`);
+            return;
+          }
+        } catch (e) { }
+      }
+    }
+    applyDataset(data);
   };
   fr.readAsText(file);
 }
@@ -665,8 +750,14 @@ function renderChrome() {
   document.getElementById("periodPill").innerHTML = `
     <div class="datebar">
       <div class="seg srcseg">
-        ${[["all", "Оба банка"], ["tb", "Т-Банк"], ["sber", "Сбер"]].map(([id, lbl]) =>
-          `<button class="btn ${state.src === id ? "active" : ""}" data-act="src" data-s="${id}">${lbl}</button>`).join("")}
+        ${[["all", "Оба банка"], ["tb", "Т-Банк"], ["sber", "Сбер"]].map(([id, lbl]) => {
+          const has = id === "all" ? true
+            : id === "tb" ? (M.sources || []).some(x => new RegExp("\u0442-?\u0431\u0430\u043d\u043a|\u0442\u0438\u043d\u044c\u043a\u043e\u0444", "i").test(x.name || ""))
+            : (M.sources || []).some(x => new RegExp("\u0441\u0431\u0435\u0440", "i").test(x.name || ""));
+          return `<button class="btn ${state.src === id ? "active" : ""}" data-act="src" data-s="${id}"
+            ${has ? "" : "disabled"} style="${has ? "" : "opacity:.4;cursor:not-allowed"}"
+            title="${has ? "" : "Выписки этого банка нет"}">${lbl}</button>`;
+        }).join("")}
       </div>
       <div class="seg presets">
         ${[["active", "Активный"], ["month", "Этот месяц"], ["prev", "Прошлый"], ["3m", "3 месяца"],
@@ -849,8 +940,14 @@ const UNKNOWN_INFO = {
 function unknownList(b) {
   return Object.keys(b.brands)
     .filter(br => b.brands[br].cat === "Прочее" && !overrides[br])
-    .map(br => ({ brand: br, info: b.brands[br], research: UNKNOWN_INFO[br] || null }))
-    .sort((x, y) => y.info.total - x.info.total);
+    .filter(br => (b.brands[br].total || 0) > 0)          // только те, где реально были траты
+    .map(br => {
+      const info = b.brands[br];
+      // чистая трата = покупки минус возвраты: показываем обе цифры, если возвраты были
+      const net = Math.round(((info.total || 0) - (info.refund || 0)) * 100) / 100;
+      return { brand: br, info, net, research: UNKNOWN_INFO[br] || null };
+    })
+    .sort((x, y) => y.net - x.net);
 }
 
 /* ------------------------------ pages ------------------------------ */
@@ -983,7 +1080,8 @@ function pageUnknown() {
               <div class="t-small t-muted">${x.info.cnt} ${plural(x.info.cnt, "операция", "операции", "операций")} ·
                 ${fmtDate(x.info.first)} — ${fmtDate(x.info.last)} · средний чек ${money(x.info.avg)}</div>
             </div>
-            <div class="unk-sum">${money(x.info.total)}</div>
+            <div class="unk-sum" title="${x.info.refund ? "покупки минус возвраты" : "сумма покупок"}">${money(x.net)}
+              ${x.info.refund ? `<div class="t-small t-muted" style="text-align:right;margin-top:2px">из них возвраты ${money(x.info.refund)}</div>` : ""}</div>
           </div>
           ${r ? `<div class="unk-body">
             <div class="unk-row"><span class="unk-k">Что нашлось</span><span>${r.find}</span></div>
@@ -1532,8 +1630,8 @@ function pageHabits() {
           <td class="num">${money(r.spend)}</td>
           <td class="num t-muted">${nf.format(r.cnt)}</td>
           <td class="num">${r.cnt ? money(r.spend / r.cnt) : "—"}</td>
-          <td class="num t-muted">${money(r.invest)}</td>
-          <td class="num t-muted">${money(r.p2p)}</td></tr>`;
+          <td class="num t-muted">${money(r.invest || 0)}</td>
+          <td class="num t-muted">${money(r.p2p || 0)}</td></tr>`;
         }).join("")}
         </tbody>
       </table>
@@ -1804,26 +1902,67 @@ function pageAnom() {
   </div>`;
 }
 
+
+function compareCard(rc, r, mm, cmp, months, b) {
+  return `      <div class="card">
+        <div class="section-head"><h2>Сравнение двух месяцев</h2><div class="hint">${monthLabel(cmp, true)} → ${monthLabel(mm, true)}</div></div>
+        <table>
+          <thead><tr><th>Показатель</th><th class="num">${monthLabel(cmp)}</th><th class="num">${monthLabel(mm)}</th><th class="num">Δ</th></tr></thead>
+          <tbody>
+            <tr><td>Расходы</td><td class="num t-muted">${money(rc.spend)}</td><td class="num">${money(r.spend)}</td>
+              <td class="num" style="color:${r.spend > rc.spend ? "#a8322a" : "#1c6b58"}">${pct(rc.spend ? (r.spend - rc.spend) / rc.spend * 100 : null)}</td></tr>
+            <tr><td>Покупок</td><td class="num t-muted">${rc.cnt}</td><td class="num">${r.cnt}</td>
+              <td class="num" style="color:${r.cnt > rc.cnt ? "#a8322a" : "#1c6b58"}">${rc.cnt ? pct((r.cnt - rc.cnt) / rc.cnt * 100) : "—"}</td></tr>
+            <tr><td>Средний чек</td><td class="num t-muted">${money(rc.check)}</td><td class="num">${money(r.check)}</td>
+              <td class="num" style="color:${r.check > rc.check ? "#a8322a" : "#1c6b58"}">${rc.check ? pct((r.check - rc.check) / rc.check * 100) : "—"}</td></tr>
+            <tr><td>Необычных операций</td><td class="num t-muted">${rc.anomalies}</td><td class="num">${r.anomalies}</td><td class="num">—</td></tr>
+          </tbody>
+        </table>
+
+        <div class="section-head" style="margin:18px 0 6px"><h2>Что изменилось по категориям</h2></div>
+        <table>
+          <thead><tr><th>Категория</th><th class="num">Δ сумма</th></tr></thead>
+          <tbody>${(() => {
+            const i1 = months.indexOf(cmp), i2 = months.indexOf(mm);
+            const rows = M.consumption.map(c => ({ c, d: (b.categories[c].series[i2] || 0) - (b.categories[c].series[i1] || 0) }))
+              .filter(x => Math.abs(x.d) > 100).sort((a, b2) => Math.abs(b2.d) - Math.abs(a.d)).slice(0, 6);
+            return rows.map(x => `<tr class="link"><td class="name">${catLink(x.c)}</td>
+              <td class="num" style="color:${x.d > 0 ? "#a8322a" : "#1c6b58"}">${x.d > 0 ? "+" : ""}${money(x.d)}</td></tr>`).join("");
+          })()}
+          </tbody>
+        </table>
+      </div>`;
+}
+
 function pageReports() {
   const b = B();
   const months = b.months;
-  if (!state.reportMonth || !months.includes(state.reportMonth)) state.reportMonth = months[months.length - 1];
-  if (!state.reportCompare || !months.includes(state.reportCompare)) {
-    const i = months.indexOf(state.reportMonth);
-    state.reportCompare = months[Math.max(0, i - 1)];
+  if (!months.length) {
+    return `${note("В выбранном периоде нет ни одного полного месяца — отчёт по месяцам строить не из чего. Выберите период пошире.", "grey", "ⓘ")}`;
   }
-  const mm = state.reportMonth, cmp = state.reportCompare;
-  const r = b.reports[mm], rc = b.reports[cmp];
-  const idx = months.indexOf(mm);
+  if (!state.reportMonth || !months.includes(state.reportMonth)) state.reportMonth = months[months.length - 1];
+  const idx = months.indexOf(state.reportMonth);
+  // сравнивать можно только с предыдущим месяцем; если его нет — сравнения не показываем
+  const cmp = idx > 0 ? months[idx - 1] : null;
+  state.reportCompare = cmp;
+  const mm = state.reportMonth;
+  const r = b.reports[mm];
+  if (!r) return `${note("Не удалось посчитать отчёт за " + monthLabel(mm, true) + ": в данных нет операций этого месяца.", "grey", "ⓘ")}`;
+  const rc = cmp ? b.reports[cmp] : null;
   const catSeries = c => b.categories[c].series[idx] || 0;
 
   const recPct = {}; RECS().forEach(x => { if (!x.stopped) recPct[x.cat] = Math.max(recPct[x.cat] || 0, x.pct); });
   const potential = M.consumption.reduce((s, c) => s + (catSeries(c) * (recPct[c] || 0) / 100), 0);
-  const partial = mm === "2026-11" || mm === "2020-10";
+  const partial = mm === String(M.period[1]).slice(0, 7);
   const recsMonth = RECS().filter(r => !r.stopped && b.reports[mm].top_cats.some(tc => tc[0] === r.cat)).slice(0, 3);
 
   const monthOptions = months.map(m => `<option value="${m}" ${m === mm ? "selected" : ""}>${monthLabel(m, true)}</option>`).join("");
   const cmpOptions = months.map(m => `<option value="${m}" ${m === cmp ? "selected" : ""}>${monthLabel(m, true)}</option>`).join("");
+  const compareBlock = rc ? `
+      <div class="filters">
+        <span class="t-small t-muted">Сравнить с</span>
+        <select id="reportCompare" data-act="report-compare">${cmpOptions}</select>
+      </div>` : `<div class="t-small t-muted">Сравнивать не с чем: это первый месяц в выбранном периоде</div>`;
 
   return `
   <div class="section" style="margin-top:0">
@@ -1832,10 +1971,7 @@ function pageReports() {
         <span class="t-small t-muted">Отчёт за</span>
         <select id="reportMonth" data-act="report-month">${monthOptions}</select>
       </div>
-      <div class="filters">
-        <span class="t-small t-muted">Сравнить с</span>
-        <select id="reportCompare" data-act="report-compare">${cmpOptions}</select>
-      </div>
+      ${compareBlock}
     </div>
   </div>
 
@@ -1882,35 +2018,7 @@ function pageReports() {
         </table>
       </div>
 
-      <div class="card">
-        <div class="section-head"><h2>Сравнение двух месяцев</h2><div class="hint">${monthLabel(cmp, true)} → ${monthLabel(mm, true)}</div></div>
-        <table>
-          <thead><tr><th>Показатель</th><th class="num">${monthLabel(cmp)}</th><th class="num">${monthLabel(mm)}</th><th class="num">Δ</th></tr></thead>
-          <tbody>
-            <tr><td>Расходы</td><td class="num t-muted">${money(rc.spend)}</td><td class="num">${money(r.spend)}</td>
-              <td class="num" style="color:${r.spend > rc.spend ? "#a8322a" : "#1c6b58"}">${pct(rc.spend ? (r.spend - rc.spend) / rc.spend * 100 : null)}</td></tr>
-            <tr><td>Покупок</td><td class="num t-muted">${rc.cnt}</td><td class="num">${r.cnt}</td>
-              <td class="num" style="color:${r.cnt > rc.cnt ? "#a8322a" : "#1c6b58"}">${rc.cnt ? pct((r.cnt - rc.cnt) / rc.cnt * 100) : "—"}</td></tr>
-            <tr><td>Средний чек</td><td class="num t-muted">${money(rc.check)}</td><td class="num">${money(r.check)}</td>
-              <td class="num" style="color:${r.check > rc.check ? "#a8322a" : "#1c6b58"}">${rc.check ? pct((r.check - rc.check) / rc.check * 100) : "—"}</td></tr>
-            <tr><td>Необычных операций</td><td class="num t-muted">${rc.anomalies}</td><td class="num">${r.anomalies}</td><td class="num">—</td></tr>
-          </tbody>
-        </table>
-
-        <div class="section-head" style="margin:18px 0 6px"><h2>Что изменилось по категориям</h2></div>
-        <table>
-          <thead><tr><th>Категория</th><th class="num">Δ сумма</th></tr></thead>
-          <tbody>${(() => {
-            const i1 = months.indexOf(cmp), i2 = months.indexOf(mm);
-            const rows = M.consumption.map(c => ({ c, d: (b.categories[c].series[i2] || 0) - (b.categories[c].series[i1] || 0) }))
-              .filter(x => Math.abs(x.d) > 100).sort((a, b2) => Math.abs(b2.d) - Math.abs(a.d)).slice(0, 6);
-            return rows.map(x => `<tr class="link"><td class="name">${catLink(x.c)}</td>
-              <td class="num" style="color:${x.d > 0 ? "#a8322a" : "#1c6b58"}">${x.d > 0 ? "+" : ""}${money(x.d)}</td></tr>`).join("");
-          })()}
-          </tbody>
-        </table>
-      </div>
-    </div>
+      ${rc ? compareCard(rc, r, mm, cmp, months, b) : '<div class="card"><div class="section-head"><h2>Сравнение двух месяцев</h2></div><div class="t-small t-muted">Это первый месяц в выбранном периоде — сравнивать не с чем. Выберите месяц позже или расширьте период.</div></div>'}    </div>
   </div>
 
   <div class="section">
@@ -2014,7 +2122,10 @@ function pageTx() {
   else if (f.kind === "transfers") rows = rows.filter(t => ["p2p", "ext_bank", "internal", "in_in", "invest_out", "invest_in", "deposit_in"].includes(t[6]));
 
   if (f.cat !== "all") rows = rows.filter(t => catName(t) === f.cat);
-  if (f.brand !== "all") rows = rows.filter(t => t[4] === f.brand);
+  if (f.brand !== "all") {
+    if (rows.some(t => t[4] === f.brand)) rows = rows.filter(t => t[4] === f.brand);
+    else f.brand = "all";           // магазина нет в этом периоде — пустой фильтр не нужен
+  }
   if (f.q) {
     const q = f.q.toLowerCase();
     rows = rows.filter(t => (t[4] + " " + t[7]).toLowerCase().includes(q));
@@ -2256,8 +2367,16 @@ function splitData() {
   const paidSum = ps.reduce((s, p) => s + num(p.paid), 0);
   const bill = num(SPLIT.total) > 0 ? num(SPLIT.total) : paidSum;
   const n = ps.length || 1;
+  // делим до копейки: остаток раздаём по одной копейке первым участникам
+  const centsTotal = Math.round(bill * 100);
+  const baseCents = Math.floor(centsTotal / n);
+  const extraCents = centsTotal - baseCents * n;
+  const shareOf = idx => (baseCents + (idx < extraCents ? 1 : 0)) / 100;
   const share = bill / n;
-  const rows = ps.map(p => ({ name: p.name || "без имени", paid: num(p.paid), bal: num(p.paid) - share }));
+  const rows = ps.map((p, idx) => {
+    const sh = shareOf(idx);
+    return { name: p.name || "без имени", paid: num(p.paid), share: sh, bal: num(p.paid) - sh };
+  });
   const debt = rows.filter(r => r.bal < -0.5).map(r => ({ name: r.name, rem: -r.bal })).sort((a, b) => b.rem - a.rem);
   const cred = rows.filter(r => r.bal > 0.5).map(r => ({ name: r.name, rem: r.bal })).sort((a, b) => b.rem - a.rem);
   const moves = [];
@@ -2269,20 +2388,21 @@ function splitData() {
     if (debt[i].rem < 0.5) i++;
     if (cred[j].rem < 0.5) j++;
   }
-  const toPot = debt.filter(d => d.rem > 0.5).map(d => ({ name: d.name, rem: d.rem }));
-  return { bill, paidSum, share, rows, moves, n, unpaid: bill - paidSum, toPot };
+  const toPot = debt.filter(d => d.rem > 0.01).map(d => ({ name: d.name, rem: d.rem }));
+  const over = paidSum - bill;
+  return { bill, paidSum, share, rows, moves, n, unpaid: bill - paidSum, over: over > 0.01 ? over : 0, toPot };
 }
 
 function splitOutHtml() {
   const d = splitData();
   return `
-    <div class="kv"><span class="k">Доля каждого</span><span class="v">${money(d.share)}</span></div>
+    <div class="kv"><span class="k">Доля каждого</span><span class="v">${money(d.share, true)}</span></div>
     <table style="margin-top:12px">
       <thead><tr><th>Участник</th><th class="num">Заплатил</th><th class="num">Доля</th><th class="num">Итог</th></tr></thead>
       <tbody>${d.rows.map(r => `<tr>
         <td>${esc(r.name)}</td>
         <td class="num">${money(r.paid)}</td>
-        <td class="num t-muted">${money(d.share)}</td>
+        <td class="num t-muted">${money(r.share, true)}</td>
         <td class="num" style="color:${r.bal < -0.5 ? "#a8322a" : r.bal > 0.5 ? "#1c6b58" : "var(--muted)"}">
           ${Math.abs(r.bal) <= 0.5 ? "в расчёте" : r.bal < 0 ? `доплатить ${money(-r.bal)}` : `получить ${money(r.bal)}`}</td>
       </tr>`).join("")}</tbody>
@@ -2291,9 +2411,9 @@ function splitOutHtml() {
     ${d.moves.length || d.toPot.length ? `<div class="section-head" style="margin-top:18px"><h3 style="font-size:14.5px;margin:0">Кто кому переводит</h3>
       <div class="hint">минимум переводов, без лишних кругов</div></div>
       <div class="grid" style="gap:8px;margin-top:10px">${d.moves.map(m => `<div class="kv">
-        <span class="k">${esc(m.from)} → ${esc(m.to)}</span><span class="v">${money(m.amt)}</span></div>`).join("")}
+        <span class="k">${esc(m.from)} → ${esc(m.to)}</span><span class="v">${money(m.amt, true)}</span></div>`).join("")}
       ${d.toPot.map(x => `<div class="kv"><span class="k">${esc(x.name)} → на неоплаченную часть счёта</span>
-        <span class="v">${money(x.rem)}</span></div>`).join("")}</div>` : ""}
+        <span class="v">${money(x.rem, true)}</span></div>`).join("")}</div>` : ""}
     ${d.paidSum <= 0.5 && !(num(SPLIT.total) > 0) ? `<div class="t-small t-muted" style="margin-top:12px">Введите суммы — покажу, кому сколько доплатить или вернуть.</div>` : ""}`;
 }
 
@@ -2309,7 +2429,7 @@ function pageSplit() {
     <div class="grid g4">
       ${kpi("Всего к разделу", money(d.bill), num(SPLIT.total) > 0 ? "общая сумма из поля" : "по сумме платежей")}
       ${kpi("Участников", d.n, `${money(d.share)} на человека`)}
-      ${kpi("Оплачено", money(d.paidSum), d.unpaid > 0.5 ? `не хватает ${money(d.unpaid)}` : "сходится с общей суммой")}
+      ${kpi("Внесли", money(d.paidSum), d.unpaid > 0.5 ? `не хватает ${money(d.unpaid)}` : (d.over ? `больше счёта на ${money(d.over)}` : "сходится с общей суммой"))}
       ${kpi("Переводов", d.moves.length, "чтобы всё закрылось")}
     </div>
   </div>
@@ -2323,10 +2443,10 @@ function pageSplit() {
     </div>
     <table class="calc-table" style="margin-top:14px">
       <thead><tr><th>Участник</th><th>Сколько заплатил</th><th class="num">Доля</th><th></th></tr></thead>
-      <tbody>${SPLIT.people.map(p => `<tr>
+      <tbody>${SPLIT.people.map((p, i) => `<tr>
         <td><input type="text" value="${esc(p.name)}" data-split="name" data-id="${p.id}" placeholder="Имя"></td>
         <td><input type="number" min="0" step="50" value="${p.paid ? p.paid : ""}" data-split="paid" data-id="${p.id}" placeholder="0" class="inp-num"></td>
-        <td class="num t-muted">${money(d.share)}</td>
+        <td class="num t-muted">${money((d.rows[i] || {}).share, true)}</td>
         <td class="num"><button class="btn sm" data-act="split-del" data-id="${p.id}" title="Убрать">×</button></td>
       </tr>`).join("")}</tbody>
     </table>
@@ -2770,6 +2890,9 @@ function onAction(e) {
   else if (act === "go-savings") { state.page = "savings"; render(); }
   else if (act === "go-data") { state.page = "data"; render(); }
   else if (act === "pick-file") { const f = document.getElementById("fileInput"); if (f) f.click(); }
+  else if (act === "import-replace") {
+    if (window.__pendingImport) { applyDataset(window.__pendingImport); window.__pendingImport = null; }
+  }
   else if (act === "try-demo") {
     if (!window.__DEMO) return;
     try {
@@ -2839,8 +2962,10 @@ function bindScen() {
   });
   const custom = document.getElementById("pctCustom");
   if (custom) custom.addEventListener("change", () => {
-    let v = parseInt(custom.value.replace(/[^\d]/g, ""), 10);
-    if (isNaN(v)) v = 20;
+    const cleaned = custom.value.replace(",", ".").replace(/[^\d.]/g, "");
+    let v = parseFloat(cleaned);
+    if (!Number.isFinite(v)) v = 20;
+    v = Math.round(v * 10) / 10;
     state.scen.pct = Math.max(0, Math.min(100, v));
     render();
   });

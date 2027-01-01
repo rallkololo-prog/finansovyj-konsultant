@@ -68,9 +68,9 @@
     const inRange = byDate.filter(r => r.iso >= from && r.iso <= to && srcOk(r));
     const spend = inRange.filter(r => (r.k === "purchase" || r.k === "fee") && r.a < 0);
 
-    const catMonth = {}, catCnt = {}, brandMonth = {}, brandCnt = {};
-    const brandCat = {}, brandTotal = {}, brandN = {}, brandRows = {}, catVals = {};
-    const monthTotal = {}, monthCnt = {}, monthCat = {};
+    const catMonth = Object.create(null), catCnt = Object.create(null), brandMonth = Object.create(null), brandCnt = Object.create(null);
+    const brandCat = Object.create(null), brandTotal = Object.create(null), brandRefund = Object.create(null), brandN = Object.create(null), brandRows = Object.create(null), catVals = Object.create(null);
+    const monthTotal = Object.create(null), monthCnt = Object.create(null), monthCat = Object.create(null);
     const wdSum = new Array(7).fill(0), wdCnt = new Array(7).fill(0);
     const hSum = new Array(24).fill(0), hCnt = new Array(24).fill(0);
     const bump = (o, k, v) => { o[k] = (o[k] || 0) + v; };
@@ -92,6 +92,13 @@
       monthCat[mm] = monthCat[mm] || {}; monthCat[mm][c] = (monthCat[mm][c] || 0) + amt;
       wdSum[r.wd] += amt; wdCnt[r.wd] += 1;
       if (r.h >= 0) { hSum[r.h] += amt; hCnt[r.h] += 1; }
+    });
+
+    // возвраты по мерчантам — чтобы «Непонятные траты» не показывали сумму возврата как трату
+    inRange.forEach(r => {
+      if (r.a > 0 && (r.k === "purchase" || r.k === "fee")) {
+        brandRefund[r.b] = (brandRefund[r.b] || 0) + r.a;
+      }
     });
 
     const total = Object.keys(brandTotal).reduce((s, b) => s + brandTotal[b], 0);
@@ -122,7 +129,7 @@
       for (let i = 1; i < rows.length; i++) gaps.push(Math.round((rows[i].t - rows[i - 1].t) / DAY));
       const amts = rows.map(x => x.amt);
       brands[b] = {
-        cat: CATS[brandCat[b]], total: r2(brandTotal[b]), cnt: rows.length,
+        cat: CATS[brandCat[b]], total: r2(brandTotal[b]), refund: r2(brandRefund[b] || 0), cnt: rows.length,
         avg: r2(brandTotal[b] / rows.length), median: r2(median(amts)), max: r2(Math.max.apply(null, amts)),
         gap_med: gaps.length ? r2(median(gaps)) : null,
         cv_amount: cv(amts),
@@ -335,7 +342,7 @@
       regular_yearly: r2(regTotal),
       hhi: Math.round(hhi),
       top10_share: tot ? r1(brandTotals.slice(0, 10).reduce((s, v) => s + v, 0) / tot * 100) : 0,
-      stability_cv: cv(b.series.total),
+      stability_cv: (function () { const v = cv(b.series.total); return v === null || v === undefined ? null : r2(v); })(),
       avg_check: b.totals.avg,
       avg_check_median: r2(median(b.small ? [] : [])),
       uncategorized_share: b.categories["Прочее"] ? b.categories["Прочее"].share : 0,
