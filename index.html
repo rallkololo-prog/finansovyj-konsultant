@@ -3667,7 +3667,7 @@ function pageCostly() {
         <select data-act="cmp-cat">
           ${M.consumption.map(c => `<option value="${esc(c)}" ${cmpCat === c ? "selected" : ""}>${esc(c)}</option>`).join("")}
         </select>
-        <span class="t-small t-muted">${cmpRows.length} компаний</span>
+        <span class="t-small t-muted">${cmpRows.length} ${plural(cmpRows.length, "компания", "компании", "компаний")}</span>
       </div>
       ${cmpRows.length ? `<table>
         <thead><tr><th>Компания</th><th class="num">Покупок</th><th class="num">Средний чек</th><th class="num">Всего</th><th class="num">К медиане</th></tr></thead>
@@ -4028,7 +4028,7 @@ function pageProfile() {
 
   <div class="section">
     <div class="card">
-      <div class="section-head"><h2>Динамика расходов</h2><div class="hint">${b.months.length} месяцев активного периода</div></div>
+      <div class="section-head"><h2>Динамика расходов</h2><div class="hint">${b.months.length} ${monthsWord(b.months.length)} активного периода</div></div>
       ${svgLine(b.series.total, b.months.map(mm => MONTHS_RU[+mm.slice(5) - 1]), { h: 170 })}
       <div class="grid g3" style="margin-top:12px">
         <div class="kv"><span class="k">Минимум</span><span class="v">${money(Math.min.apply(null, b.series.total.filter(v => v > 0)))}</span></div>
